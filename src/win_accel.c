@@ -307,7 +307,9 @@ static int32_t wa_apply_axis(struct wa_state *st, int32_t delta, int32_t *remain
 
     gain_q16 = wa_threshold_gain(cfg, (uint32_t)magnitude);
 
-    if (cfg->accel_ppb != 0) {
+    /* mouseaccel only rides along when this axis already crossed a threshold;
+     * an axis below T1 is passed through untouched. */
+    if (gain_q16 != 65536 && cfg->accel_ppb != 0) {
         int32_t extra = wa_extra_gain(cfg, (uint32_t)magnitude, dt_us);
 
         gain_q16 = (int32_t)(((int64_t)gain_q16 * extra) >> 16);
