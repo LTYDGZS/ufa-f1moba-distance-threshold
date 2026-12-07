@@ -1,38 +1,31 @@
 /*
- * UFA Windows legacy mouse acceleration (win32k DoMouseAccel port)
+ * UFA Windows mouse acceleration (win32k DoMouseAccel port, configurable gains)
  *
  * SPDX-License-Identifier: MIT
  *
- * Faithful port of the pre-XP / MouseSpeed==2 pointer acceleration found in
- * Windows ntuser (kernel/ntinput.c, DoMouseAccel):
+ * Base behaviour is a faithful port of Windows ntuser DoMouseAccel():
  *
- *     LONG DoMouseAccel(LONG Delta)
- *     {
- *         LONG newDelta = Delta;
- *         if (abs(Delta) > gMouseThresh1) {
- *             newDelta *= 2;
- *             if ((abs(Delta) > gMouseThresh2) && (gMouseSpeed == 2)) {
- *                 newDelta *= 2;               // 4x total
- *             }
- *         }
- *         return newDelta;
+ *     if (abs(delta) > threshold1) {
+ *         delta *= gain1;
+ *         if (abs(delta) > threshold2 && mode == 2) delta *= gain2;
  *     }
  *
- * It is applied per axis and per input report, exactly like Win32k applies it
- * per mouse event.  No speed integration, no curves, no sensitivity scaling:
- * Windows itself still applies MouseSensitivity to whatever this firmware
- * emits, so applying it here would double-scale.
+ * Differences from the original:
+ *   - gain1 / gain2 are runtime values in Q16.16, so fractional gains such as
+ *     1.75x are possible (Windows only has the integer 2x / 4x);
+ *   - thresholds are 32-bit and have no practical upper bound;
+ *   - both are stored in NVS and set over USB CDC.
  *
- * Configuration comes over a USB CDC ACM serial port:
+ * With gain1 = gain2 = 2.0 the output is bit-for-bit the Windows behaviour.
+ * Fractional gains keep a per-axis remainder so slow movements are not lost.
+ *
+ * Configuration protocol (USB CDC ACM, 115200 8N1, one line per command):
  *     PING
- *     GET
- *     SET <mode> <threshold1> <threshold2>
+ *     INFO
+ *     GET                                   -> CFG 2 <mode> <t1> <t2> <g1> <g2>
+ *     SET <mode> <t1> <t2> <g1> <g2>        -> OK | ERR range | ERR save
  *     SAVE
  *     RESET
- *     INFO
- *
- * Every accepted SET is written to Zephyr settings (NVS) before it is
- * acknowledged, so unplugging immediately afterwards does not lose it.
  */
 
 #define DT_DRV_COMPAT zmk_input_processor_win_accel
@@ -53,24 +46,32 @@
 #include <stdint.h>
 #include <string.h>
 
-#define WA_MAGIC 0x57414331u /* "WAC1" */
-#define WA_VERSION 1
-#define WA_MAX_LINE 128
-#define WA_MAX_THRESHOLD 1000
+#define WA_MAGIC 0x57414332u /* "WAC2" */
+#define WA_VERSION 2
+#define WA_MAX_LINE 160
+
+/* Thresholds are plain counts; the app may type any positive value. */
+#define WA_MAX_THRESHOLD 1000000000u
+
+/* 65535x is far beyond anything useful, but stops int64 overflow. */
+#define WA_MAX_GAIN_Q16 ((int64_t)65535 << 16)
 
 struct wa_config {
     uint32_t magic;
     uint16_t version;
-    uint8_t mode;      /* 0 = off, 1 = threshold 1 only, 2 = both thresholds */
+    uint8_t mode; /* 0 = off, 1 = one threshold, 2 = two thresholds */
     uint8_t reserved;
-    uint16_t threshold1;
-    uint16_t threshold2;
-    uint16_t reserved2;
+    uint32_t threshold1;
+    uint32_t threshold2;
+    uint32_t gain1_q16;
+    uint32_t gain2_q16;
     uint32_t crc;
 };
 
 struct wa_state {
     uint32_t cfg_gen;
+    int32_t rem_x;
+    int32_t rem_y;
     struct wa_config cfg;
 };
 
@@ -90,7 +91,6 @@ static void wa_finish_config(struct wa_config *cfg) {
     cfg->magic = WA_MAGIC;
     cfg->version = WA_VERSION;
     cfg->reserved = 0;
-    cfg->reserved2 = 0;
     cfg->crc = wa_calc_crc(cfg);
 }
 
@@ -99,6 +99,12 @@ static bool wa_validate_fields(const struct wa_config *cfg) {
         return false;
     }
     if (cfg->threshold1 > WA_MAX_THRESHOLD || cfg->threshold2 > WA_MAX_THRESHOLD) {
+        return false;
+    }
+    if ((int64_t)cfg->gain1_q16 <= 0 || (int64_t)cfg->gain1_q16 > WA_MAX_GAIN_Q16) {
+        return false;
+    }
+    if ((int64_t)cfg->gain2_q16 <= 0 || (int64_t)cfg->gain2_q16 > WA_MAX_GAIN_Q16) {
         return false;
     }
     return true;
@@ -119,6 +125,8 @@ static void wa_defaults(struct wa_config *cfg) {
     cfg->mode = 1;
     cfg->threshold1 = 6;
     cfg->threshold2 = 10;
+    cfg->gain1_q16 = 2 << 16; /* 2.00x, Windows DoMouseAccel default */
+    cfg->gain2_q16 = 2 << 16; /* 2.00x, cumulative 4.00x */
     wa_finish_config(cfg);
 }
 
@@ -201,19 +209,39 @@ static void wa_refresh_config(struct wa_state *st) {
     st->cfg_gen = seq;
 }
 
-/* Windows DoMouseAccel(), one axis at a time. */
-static int32_t wa_accel_axis(const struct wa_config *cfg, int32_t delta) {
-    int32_t magnitude = delta < 0 ? -delta : delta;
+/* Q16.16 multiply with a per-axis remainder so 1.5x on 1 count still adds up. */
+static int32_t wa_scale(int32_t value, uint32_t gain_q16, int32_t *remainder) {
+    int64_t scaled = (int64_t)value * (int64_t)gain_q16 + *remainder;
+    int64_t whole = scaled >> 16;
 
-    if (cfg->mode == 0 || cfg->threshold1 == 0) {
+    if (whole > 32767) {
+        *remainder = 0;
+        return 32767;
+    }
+    if (whole < -32767) {
+        *remainder = 0;
+        return -32767;
+    }
+
+    *remainder = (int32_t)(scaled - (whole << 16));
+    return (int32_t)whole;
+}
+
+/* One axis, thresholds compared against the original (pre-gain) delta. */
+static int32_t wa_accel_axis(const struct wa_config *cfg, int32_t delta, int32_t *remainder) {
+    int32_t magnitude;
+
+    if (cfg->mode == 0) {
         return delta;
     }
-    if (magnitude > (int32_t)cfg->threshold1) {
-        delta *= 2;
-        if (cfg->mode == 2 && cfg->threshold2 != 0 &&
-            magnitude > (int32_t)cfg->threshold2) {
-            delta *= 2;
-        }
+
+    magnitude = delta < 0 ? -delta : delta;
+
+    if (cfg->threshold1 > 0 && (uint32_t)magnitude > cfg->threshold1) {
+        delta = wa_scale(delta, cfg->gain1_q16, remainder);
+    }
+    if (cfg->mode == 2 && cfg->threshold2 > 0 && (uint32_t)magnitude > cfg->threshold2) {
+        delta = wa_scale(delta, cfg->gain2_q16, remainder);
     }
     return delta;
 }
@@ -239,7 +267,11 @@ static int wa_handle_event(const struct device *dev, struct input_event *event, 
         return ZMK_INPUT_PROC_CONTINUE;
     }
 
-    event->value = CLAMP(wa_accel_axis(&st->cfg, event->value), -32767, 32767);
+    if (event->code == INPUT_REL_X) {
+        event->value = wa_accel_axis(&st->cfg, event->value, &st->rem_x);
+    } else {
+        event->value = wa_accel_axis(&st->cfg, event->value, &st->rem_y);
+    }
 
     return ZMK_INPUT_PROC_CONTINUE;
 }
@@ -283,6 +315,30 @@ static void wa_put_int(int64_t value) {
     }
 }
 
+/* Print a Q16.16 gain as a plain decimal with up to 3 fractional digits. */
+static void wa_put_gain(uint32_t gain_q16) {
+    uint64_t whole = gain_q16 >> 16;
+    uint64_t frac = ((uint64_t)(gain_q16 & 0xFFFF) * 1000 + 32768) >> 16;
+
+    if (frac >= 1000) {
+        whole++;
+        frac -= 1000;
+    }
+
+    wa_put_int((int64_t)whole);
+    if (frac != 0) {
+        char digits[4];
+        digits[0] = '.';
+        digits[1] = (char)('0' + (frac / 100) % 10);
+        digits[2] = (char)('0' + (frac / 10) % 10);
+        digits[3] = (char)('0' + frac % 10);
+        for (int i = 3; i > 1 && digits[i] == '0'; i--) {
+            digits[i] = '\0';
+        }
+        wa_puts(digits);
+    }
+}
+
 static void wa_print_config(void) {
     struct wa_config cfg;
 
@@ -299,6 +355,10 @@ static void wa_print_config(void) {
     wa_put_int(cfg.threshold1);
     wa_puts(" ");
     wa_put_int(cfg.threshold2);
+    wa_puts(" ");
+    wa_put_gain(cfg.gain1_q16);
+    wa_puts(" ");
+    wa_put_gain(cfg.gain2_q16);
     wa_puts("\r\n");
 }
 
@@ -311,13 +371,9 @@ static void wa_skip_spaces(const char **cursor) {
 static bool wa_parse_int(const char **cursor, int32_t *out) {
     const char *p = *cursor;
     int64_t value = 0;
-    bool negative = false;
 
     wa_skip_spaces(&p);
-    if (*p == '-') {
-        negative = true;
-        p++;
-    } else if (*p == '+') {
+    if (*p == '+') {
         p++;
     }
     if (*p < '0' || *p > '9') {
@@ -330,7 +386,51 @@ static bool wa_parse_int(const char **cursor, int32_t *out) {
         }
         p++;
     }
-    *out = (int32_t)(negative ? -value : value);
+    *out = (int32_t)value;
+    *cursor = p;
+    return true;
+}
+
+/* Parse a non-negative decimal into Q16.16, up to 6 fractional digits. */
+static bool wa_parse_gain(const char **cursor, uint32_t *out) {
+    const char *p = *cursor;
+    uint64_t integer = 0;
+    uint64_t fraction = 0;
+    uint64_t scale = 1;
+
+    wa_skip_spaces(&p);
+    if (*p == '+') {
+        p++;
+    }
+    if (*p < '0' || *p > '9') {
+        return false;
+    }
+    while (*p >= '0' && *p <= '9') {
+        integer = integer * 10 + (uint64_t)(*p - '0');
+        if (integer > (WA_MAX_GAIN_Q16 >> 16)) {
+            return false;
+        }
+        p++;
+    }
+    if (*p == '.') {
+        int digits = 0;
+        p++;
+        while (*p >= '0' && *p <= '9' && digits < 6) {
+            fraction = fraction * 10 + (uint64_t)(*p - '0');
+            scale *= 10;
+            digits++;
+            p++;
+        }
+        while (*p >= '0' && *p <= '9') {
+            p++;
+        }
+    }
+
+    uint64_t value = (integer << 16) + (fraction << 16) / scale;
+    if (value <= 0 || (int64_t)value > WA_MAX_GAIN_Q16) {
+        return false;
+    }
+    *out = (uint32_t)value;
     *cursor = p;
     return true;
 }
@@ -340,9 +440,14 @@ static int wa_parse_set(const char *line, struct wa_config *out) {
     int32_t mode;
     int32_t threshold1;
     int32_t threshold2;
+    uint32_t gain1;
+    uint32_t gain2;
 
     if (!wa_parse_int(&p, &mode) || !wa_parse_int(&p, &threshold1) ||
         !wa_parse_int(&p, &threshold2)) {
+        return -EINVAL;
+    }
+    if (!wa_parse_gain(&p, &gain1) || !wa_parse_gain(&p, &gain2)) {
         return -EINVAL;
     }
 
@@ -351,8 +456,8 @@ static int wa_parse_set(const char *line, struct wa_config *out) {
         return -EINVAL;
     }
 
-    if (mode < 0 || mode > 2 || threshold1 < 0 || threshold1 > WA_MAX_THRESHOLD ||
-        threshold2 < 0 || threshold2 > WA_MAX_THRESHOLD) {
+    if (mode < 0 || mode > 2 || threshold1 < 0 || threshold1 > (int32_t)WA_MAX_THRESHOLD ||
+        threshold2 < 0 || threshold2 > (int32_t)WA_MAX_THRESHOLD) {
         return -EINVAL;
     }
 
@@ -360,8 +465,10 @@ static int wa_parse_set(const char *line, struct wa_config *out) {
 
     memset(&cfg, 0, sizeof(cfg));
     cfg.mode = (uint8_t)mode;
-    cfg.threshold1 = (uint16_t)threshold1;
-    cfg.threshold2 = (uint16_t)threshold2;
+    cfg.threshold1 = (uint32_t)threshold1;
+    cfg.threshold2 = (uint32_t)threshold2;
+    cfg.gain1_q16 = gain1;
+    cfg.gain2_q16 = gain2;
     wa_finish_config(&cfg);
     *out = cfg;
     return 0;
@@ -375,7 +482,7 @@ static void wa_process_line(char *line) {
     if (!strcmp(line, "PING")) {
         wa_puts("PONG\r\n");
     } else if (!strcmp(line, "INFO")) {
-        wa_puts("UFA-WINACCEL 1 2 1000\r\n");
+        wa_puts("UFA-WINACCEL 2 2 65535\r\n");
     } else if (!strcmp(line, "GET")) {
         wa_print_config();
     } else if (!strcmp(line, "SAVE")) {
@@ -411,7 +518,7 @@ static void wa_process_line(char *line) {
             wa_puts("OK\r\n");
         }
     } else if (!strcmp(line, "HELP")) {
-        wa_puts("PING | INFO | GET | SET <mode> <t1> <t2> | SAVE | RESET\r\n");
+        wa_puts("PING | INFO | GET | SET <mode> <t1> <t2> <gain1> <gain2> | SAVE | RESET\r\n");
     } else {
         wa_puts("ERR cmd\r\n");
     }
@@ -428,7 +535,7 @@ static void wa_cmd_thread(void *unused1, void *unused2, void *unused3) {
     while (!device_is_ready(wa_uart)) {
         k_msleep(100);
     }
-    wa_puts("UFA-WINACCEL 1 ready\r\n");
+    wa_puts("UFA-WINACCEL 2 ready\r\n");
 
     while (1) {
         uint8_t ch;
@@ -451,7 +558,7 @@ static void wa_cmd_thread(void *unused1, void *unused2, void *unused3) {
     }
 }
 
-K_THREAD_STACK_DEFINE(wa_cmd_stack, 2048);
+K_THREAD_STACK_DEFINE(wa_cmd_stack, 2560);
 static struct k_thread wa_cmd_thread_data;
 
 static int wa_cmd_start(void) {
