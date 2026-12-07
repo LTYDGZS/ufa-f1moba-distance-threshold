@@ -45,7 +45,7 @@
     mou0_mmv_il {
         compatible = "zmk,input-listener";
         device = <&mou0>;
-        input-processors = <&td_accel>;
+        input-processors = <&win_accel>;
     };
 
     keymap {

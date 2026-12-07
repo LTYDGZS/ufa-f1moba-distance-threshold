@@ -1,14 +1,15 @@
-# UFA distance-threshold mouse acceleration
-config ZMK_INPUT_PROCESSOR_DISTANCE_THRESHOLD
-    bool "Distance-threshold mouse acceleration"
+﻿# UFA Windows legacy mouse acceleration (win32k DoMouseAccel)
+config ZMK_INPUT_PROCESSOR_WIN_ACCEL
+    bool "Windows legacy mouse acceleration"
     default y
     depends on ZMK_POINTING
     help
-      Accumulates the distance travelled since the mouse last stopped and
-      multiplies each report by a configurable, cumulative gain.
+      Port of Windows ntuser DoMouseAccel: each axis is doubled when its
+      report exceeds threshold1, and doubled again when the mode is 2 and it
+      also exceeds threshold2.
 
-config ZMK_INPUT_PROCESSOR_DISTANCE_THRESHOLD_MAX_LISTENERS
-    int "Maximum number of distance-threshold listeners"
-    default 2
+config ZMK_INPUT_PROCESSOR_WIN_ACCEL_MAX_LISTENERS
+    int "Maximum number of win-accel listeners"
+    default 1
     range 1 8
-    depends on ZMK_INPUT_PROCESSOR_DISTANCE_THRESHOLD
+    depends on ZMK_INPUT_PROCESSOR_WIN_ACCEL

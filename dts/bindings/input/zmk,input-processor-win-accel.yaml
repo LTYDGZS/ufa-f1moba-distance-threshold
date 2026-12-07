@@ -1,0 +1,18 @@
+﻿description: |
+  Windows legacy mouse acceleration (win32k DoMouseAccel).
+
+  Per axis and per report: when |delta| > threshold1 the delta is doubled;
+  when mode == 2 and |delta| > threshold2 it is doubled again (4x total).
+  Parameters are supplied at runtime over USB CDC and stored in NVS.
+
+compatible: "zmk,input-processor-win-accel"
+
+properties:
+  "#input-processor-cells":
+    type: int
+    required: true
+    const: 0
+
+  # Accepted for compatibility with ZMK's listener; not used by this driver.
+  track-remainders:
+    type: boolean

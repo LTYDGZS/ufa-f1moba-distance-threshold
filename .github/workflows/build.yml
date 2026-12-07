@@ -16,4 +16,4 @@ jobs:
     with:
       build_matrix_path: build.yaml
       config_path: config
-      archive_name: ufa-f1moba-distance-threshold
+      archive_name: ufa-f1moba-winaccel

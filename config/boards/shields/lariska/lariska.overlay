@@ -9,10 +9,9 @@
 		zmk,backlight = &backlight;
     }; 
 
-    td_accel: td_accel {
-        compatible = "zmk,input-processor-distance-threshold";
+    win_accel: win_accel {
+        compatible = "zmk,input-processor-win-accel";
         #input-processor-cells = <0>;
-        track-remainders;
     };
 
     vbatt: vbatt {
