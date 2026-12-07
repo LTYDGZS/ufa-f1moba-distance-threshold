@@ -42,6 +42,11 @@
 #include <zephyr/sys/crc.h>
 #include <zephyr/sys/util.h>
 #include <zephyr/dt-bindings/input/input-event-codes.h>
+#include <zephyr/sys/reboot.h>
+
+#if IS_ENABLED(CONFIG_RETENTION_BOOT_MODE)
+#include <zephyr/retention/bootmode.h>
+#endif
 
 #include <drivers/input_processor.h>
 #include <zmk/endpoints.h>
@@ -719,8 +724,17 @@ static void wa_process_line(char *line) {
             return;
         }
         wa_commit(&cfg);
+    } else if (!strcmp(line, "BOOT")) {
+        wa_puts("OK\r\n");
+        k_msleep(80);
+#if IS_ENABLED(CONFIG_RETENTION_BOOT_MODE)
+        bootmode_set(BOOT_MODE_TYPE_BOOTLOADER);
+        sys_reboot(SYS_REBOOT_WARM);
+#else
+        sys_reboot(SYS_REBOOT_WARM);
+#endif
     } else if (!strcmp(line, "HELP")) {
-        wa_puts("PING | INFO | GET | SET <mode> <t1> <t2> <g1> <g2> | "
+        wa_puts("PING | INFO | GET | SET <mode> <t1> <t2> <g1> <g2> | BOOT | "
                 "CURVE <x0> <g0> ... <x4> <g4> | SAVE | RESET\r\n");
     } else {
         wa_puts("ERR cmd\r\n");
