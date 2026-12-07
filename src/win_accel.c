@@ -464,13 +464,14 @@ static void wa_put_int(int64_t value) {
 
 /* Print a Q16.16 gain as a decimal with up to 6 fractional digits. */
 static void wa_put_gain(uint32_t gain_q16) {
-    static const uint32_t pow10[6] = {100000, 10000, 1000, 100, 10, 1};
-    char digits[6];
+    static const uint32_t pow10[4] = {1000, 100, 10, 1};
+    char digits[4];
     uint64_t whole = gain_q16 >> 16;
-    uint64_t frac = ((uint64_t)(gain_q16 & 0xFFFF) * 1000000 + 32768) >> 16;
-    int length = 6;
+    /* Q16.16 cannot represent 1.3 exactly; 4 decimals keeps 1.3 looking like 1.3. */
+    uint64_t frac = ((uint64_t)(gain_q16 & 0xFFFF) * 10000 + 32768) >> 16;
+    int length = 4;
 
-    if (frac >= 1000000) {
+    if (frac >= 10000) {
         whole++;
         frac = 0;
     }
@@ -480,7 +481,7 @@ static void wa_put_gain(uint32_t gain_q16) {
         return;
     }
 
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 4; i++) {
         digits[i] = (char)('0' + (uint8_t)((frac / pow10[i]) % 10));
     }
     while (length > 1 && digits[length - 1] == '0') {
