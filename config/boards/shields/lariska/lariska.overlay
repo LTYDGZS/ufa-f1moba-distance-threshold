@@ -132,8 +132,8 @@ encoder: &qdec0 {
 
 		// paw3395 driver parameters
 		irq-gpios = <&gpio0 7 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
-		cpi-gpios = <&gpio1 15 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
-		cpi = <600 1200 2400 3200>;
+		/* DPI cycling needs zmk-behavior-sensor-attr-cycle; fixed CPI for now */
+		cpi = <1200>;
 		// swap-xy; /* optional */
 		invert-x; /* optional */
 		// invert-y; /* optional */

@@ -1,5 +1,5 @@
 ---
 include:
-  - board: nice_nano
+  - board: nice_nano//zmk
     shield: lariska
     artifact-name: ufa-f1moba-distance-threshold
