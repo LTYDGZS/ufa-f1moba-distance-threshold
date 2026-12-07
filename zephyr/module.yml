@@ -1,0 +1,6 @@
+name: ufa_distance_threshold
+build:
+  cmake: .
+  kconfig: Kconfig
+  settings:
+    dts_root: .

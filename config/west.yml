@@ -1,0 +1,25 @@
+manifest:
+  remotes:
+    - name: zmkfirmware
+      url-base: https://github.com/zmkfirmware
+    - name: ggrocer
+      url-base: https://github.com/greengrocer98
+    - name: badjeff
+      url-base: https://github.com/badjeff
+  projects:
+    # Pinned so a future ZMK main change cannot break a previously working UF2.
+    - name: zmk
+      remote: zmkfirmware
+      revision: 603bc3c75759ae59ead26d7e772f91157833a2e8
+      import: app/west.yml
+    - name: zmk-paw3395-driver
+      remote: ggrocer
+      revision: 586803f02441b7d84f12f077a2fca540b3e9d9d5
+    - name: zmk-vfx-rgbled-indicator
+      remote: ggrocer
+      revision: 1649d732d86fbe36ca6d197f3bb2d9da266d8ac1
+    - name: zmk-input-processor-report-rate-limit
+      remote: badjeff
+      revision: b056cb135525933743e2627150fb390f9d4b2461
+  self:
+    path: config

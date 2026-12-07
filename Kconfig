@@ -1,0 +1,14 @@
+# UFA distance-threshold mouse acceleration
+config ZMK_INPUT_PROCESSOR_DISTANCE_THRESHOLD
+    bool "Distance-threshold mouse acceleration"
+    default y
+    depends on ZMK_POINTING
+    help
+      Accumulates the distance travelled since the mouse last stopped and
+      multiplies each report by a configurable, cumulative gain.
+
+config ZMK_INPUT_PROCESSOR_DISTANCE_THRESHOLD_MAX_LISTENERS
+    int "Maximum number of distance-threshold listeners"
+    default 2
+    range 1 8
+    depends on ZMK_INPUT_PROCESSOR_DISTANCE_THRESHOLD
