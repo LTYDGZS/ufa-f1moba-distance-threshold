@@ -12,11 +12,10 @@
  *         if (|d| > T2 && mousespeed == 2)
  *             gain = M2;
  *     }
- *     gain *= scale(axis)                 // X scale or Y scale
  *     out = clamp(d * gain)
  *
  * No hold time, no transition: the multiplier is re-decided on every report.
- * No artificial caps: M1/M2/scale may be any positive value; only the Q16.16
+ * No artificial caps: M1/M2 may be any positive value; only the Q16.16
  * representation itself limits a multiplier to 65535x.
  *
  * Windows "enhance pointer precision" MUST be off (MouseSpeed = 0).
@@ -25,7 +24,7 @@
  *   PING
  *   INFO
  *   GET
- *   CONF <mousespeed> <t1> <t2> <m1> <m2> <xscale> <yscale> <min_move>
+ *   CONF <mousespeed> <t1> <t2> <m1> <m2> <min_move>
  *   SAVE
  *   RESET
  *   BOOT
@@ -54,8 +53,8 @@
 #include <stdint.h>
 #include <string.h>
 
-#define WA_MAGIC 0x57414339u /* "WAC9" */
-#define WA_VERSION 9
+#define WA_MAGIC 0x57414341u /* "WACA" */
+#define WA_VERSION 10
 #define WA_MAX_LINE 128
 #define WA_MAX_THRESHOLD 2000000000u
 
@@ -73,8 +72,6 @@ struct wa_config {
     uint32_t threshold2;
     uint32_t mult1_q16;
     uint32_t mult2_q16;
-    uint32_t scale_x_q16;
-    uint32_t scale_y_q16;
     uint16_t min_move;
     uint16_t reserved2;
     uint32_t crc;
@@ -121,9 +118,6 @@ static bool wa_validate_fields(const struct wa_config *cfg) {
     if (!wa_mult_valid(cfg->mult1_q16) || !wa_mult_valid(cfg->mult2_q16)) {
         return false;
     }
-    if (!wa_mult_valid(cfg->scale_x_q16) || !wa_mult_valid(cfg->scale_y_q16)) {
-        return false;
-    }
     return true;
 }
 
@@ -144,8 +138,6 @@ static void wa_defaults(struct wa_config *cfg) {
     cfg->threshold2 = 10;
     cfg->mult1_q16 = 2 << 16;
     cfg->mult2_q16 = 4 << 16;
-    cfg->scale_x_q16 = 65536;
-    cfg->scale_y_q16 = 65536;
     cfg->min_move = 1;
     wa_finish_config(cfg);
 }
@@ -238,16 +230,6 @@ static int32_t wa_apply_axis(struct wa_state *st, int32_t delta, int32_t *remain
                     (uint32_t)magnitude > cfg->threshold2)
                        ? (int64_t)cfg->mult2_q16
                        : (int64_t)cfg->mult1_q16;
-    }
-
-    /* Per-axis output scaling, applied after the threshold decision.
-     * Split the Q16 multiply so two 65535x values cannot overflow int64. */
-    {
-        int64_t scale_q16 = is_x ? (int64_t)cfg->scale_x_q16 : (int64_t)cfg->scale_y_q16;
-        int64_t hi = (gain_q16 >> 16) * scale_q16;
-        int64_t lo = ((gain_q16 & 0xFFFF) * scale_q16) >> 16;
-
-        gain_q16 = hi + lo;
     }
 
     if (gain_q16 > WA_MAX_MULT_Q16) {
@@ -409,10 +391,6 @@ static void wa_print_config(void) {
     wa_puts(" ");
     wa_put_gain(cfg.mult2_q16);
     wa_puts(" ");
-    wa_put_gain(cfg.scale_x_q16);
-    wa_puts(" ");
-    wa_put_gain(cfg.scale_y_q16);
-    wa_puts(" ");
     wa_put_int(cfg.min_move);
     wa_puts("\r\n");
 }
@@ -496,14 +474,11 @@ static int wa_parse_conf(const char *line, struct wa_config *cfg) {
     int64_t threshold2;
     uint32_t mult1;
     uint32_t mult2;
-    uint32_t scale_x;
-    uint32_t scale_y;
     int64_t min_move;
 
     if (!wa_parse_int(&p, &mousespeed) || !wa_parse_int(&p, &threshold1) ||
         !wa_parse_int(&p, &threshold2) || !wa_parse_gain(&p, &mult1) ||
-        !wa_parse_gain(&p, &mult2) || !wa_parse_gain(&p, &scale_x) ||
-        !wa_parse_gain(&p, &scale_y) || !wa_parse_int(&p, &min_move)) {
+        !wa_parse_gain(&p, &mult2) || !wa_parse_int(&p, &min_move)) {
         return -EINVAL;
     }
 
@@ -525,8 +500,6 @@ static int wa_parse_conf(const char *line, struct wa_config *cfg) {
     cfg->threshold2 = (uint32_t)threshold2;
     cfg->mult1_q16 = mult1;
     cfg->mult2_q16 = mult2;
-    cfg->scale_x_q16 = scale_x;
-    cfg->scale_y_q16 = scale_y;
     cfg->min_move = (uint16_t)MIN(min_move, (int64_t)65535);
     wa_finish_config(cfg);
     return wa_validate_fields(cfg) ? 0 : -EINVAL;
@@ -554,7 +527,7 @@ static void wa_process_line(char *line) {
     if (!strcmp(line, "PING")) {
         wa_puts("PONG\r\n");
     } else if (!strcmp(line, "INFO")) {
-        wa_puts("UFA-WINACCEL 9 2 2000000000\r\n");
+        wa_puts("UFA-WINACCEL 10 1 2000000000\r\n");
     } else if (!strcmp(line, "GET")) {
         wa_print_config();
     } else if (!strcmp(line, "SAVE")) {
@@ -601,7 +574,7 @@ static void wa_process_line(char *line) {
         sys_reboot(SYS_REBOOT_WARM);
 #endif
     } else if (!strcmp(line, "HELP")) {
-        wa_puts("PING | INFO | GET | CONF <mousespeed> <t1> <t2> <m1> <m2> <xscale> <yscale> "
+        wa_puts("PING | INFO | GET | CONF <mousespeed> <t1> <t2> <m1> <m2> "
                 "<min_move> | SAVE | RESET | BOOT\r\n");
     } else {
         wa_puts("ERR cmd\r\n");
@@ -619,7 +592,7 @@ static void wa_cmd_thread(void *unused1, void *unused2, void *unused3) {
     while (!device_is_ready(wa_uart)) {
         k_msleep(100);
     }
-    wa_puts("UFA-WINACCEL 9 ready\r\n");
+    wa_puts("UFA-WINACCEL 10 ready\r\n");
 
     while (1) {
         uint8_t ch;
