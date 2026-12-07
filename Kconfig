@@ -1,4 +1,4 @@
-﻿# UFA Windows legacy mouse acceleration (win32k DoMouseAccel)
+# UFA Windows legacy mouse acceleration (win32k DoMouseAccel)
 config ZMK_INPUT_PROCESSOR_WIN_ACCEL
     bool "Windows legacy mouse acceleration"
     default y

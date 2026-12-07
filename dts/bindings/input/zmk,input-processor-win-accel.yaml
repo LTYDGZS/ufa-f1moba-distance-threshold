@@ -1,4 +1,4 @@
-﻿description: |
+description: |
   Windows legacy mouse acceleration (win32k DoMouseAccel).
 
   Per axis and per report: when |delta| > threshold1 the delta is doubled;
