@@ -1,29 +1,33 @@
 /*
- * UFA Windows mouse acceleration (win32k DoMouseAccel port, configurable gains)
+ * UFA Windows mouse acceleration (win32k DoMouseAccel + smooth 5-point curve)
  *
  * SPDX-License-Identifier: MIT
  *
- * Base behaviour is a faithful port of Windows ntuser DoMouseAccel():
+ * Mode 1 / 2 - faithful port of Windows ntuser DoMouseAccel():
  *
  *     if (abs(delta) > threshold1) {
  *         delta *= gain1;
  *         if (abs(delta) > threshold2 && mode == 2) delta *= gain2;
  *     }
+ *   Applied per axis and per report.  gain1/gain2 are Q16.16 so fractional
+ *   gains work (Windows itself only has the integer 2x / 4x).
  *
- * Differences from the original:
- *   - gain1 / gain2 are runtime values in Q16.16, so fractional gains such as
- *     1.75x are possible (Windows only has the integer 2x / 4x);
- *   - thresholds are 32-bit and have no practical upper bound;
- *   - both are stored in NVS and set over USB CDC.
+ * Mode 3 - smooth vector curve:
  *
- * With gain1 = gain2 = 2.0 the output is bit-for-bit the Windows behaviour.
- * Fractional gains keep a per-axis remainder so slow movements are not lost.
+ *     magnitude = sqrt(dx*dx + dy*dy)          // this report's total speed
+ *     gain      = curve_lookup(magnitude)      // 5 points, smoothstep between
+ *     dx *= gain; dy *= gain;                  // one gain, direction preserved
  *
- * Configuration protocol (USB CDC ACM, 115200 8N1, one line per command):
+ *   The curve is five (speed, gain) pairs.  Between points the gain is
+ *   interpolated with a smoothstep so the transitions have no hard steps.
+ *   Beyond the last point the gain saturates at the last value.
+ *
+ * Everything is stored in NVS and configured over USB CDC ACM:
  *     PING
  *     INFO
- *     GET                                   -> CFG 2 <mode> <t1> <t2> <g1> <g2>
- *     SET <mode> <t1> <t2> <g1> <g2>        -> OK | ERR range | ERR save
+ *     GET
+ *     SET <mode> <t1> <t2> <g1> <g2>
+ *     CURVE <x0> <g0> <x1> <g1> <x2> <g2> <x3> <g3> <x4> <g4>
  *     SAVE
  *     RESET
  */
@@ -40,31 +44,37 @@
 #include <zephyr/dt-bindings/input/input-event-codes.h>
 
 #include <drivers/input_processor.h>
+#include <zmk/endpoints.h>
+#include <zmk/hid.h>
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
-#define WA_MAGIC 0x57414332u /* "WAC2" */
-#define WA_VERSION 2
-#define WA_MAX_LINE 160
+#define WA_MAGIC 0x57414333u /* "WAC3" */
+#define WA_VERSION 3
+#define WA_MAX_LINE 200
+#define WA_CURVE_POINTS 5
 
-/* Thresholds are plain counts; the app may type any positive value. */
-#define WA_MAX_THRESHOLD 1000000000u
+/* Thresholds / curve speeds are plain counts; the app may type any value. */
+#define WA_MAX_SPEED 1000000000u
 
 /* 65535x is far beyond anything useful, but stops int64 overflow. */
 #define WA_MAX_GAIN_Q16 ((int64_t)65535 << 16)
+#define WA_MIN_GAIN_Q16 256 /* 1/256x, keeps the multiplier non-zero */
 
 struct wa_config {
     uint32_t magic;
     uint16_t version;
-    uint8_t mode; /* 0 = off, 1 = one threshold, 2 = two thresholds */
+    uint8_t mode; /* 0 off, 1 one threshold, 2 two thresholds, 3 curve */
     uint8_t reserved;
     uint32_t threshold1;
     uint32_t threshold2;
     uint32_t gain1_q16;
     uint32_t gain2_q16;
+    uint32_t curve_x[WA_CURVE_POINTS];
+    uint32_t curve_gain_q16[WA_CURVE_POINTS];
     uint32_t crc;
 };
 
@@ -72,6 +82,11 @@ struct wa_state {
     uint32_t cfg_gen;
     int32_t rem_x;
     int32_t rem_y;
+    /* mode 3 has to see both axes of one report before it can decide */
+    bool have_x;
+    bool have_y;
+    int32_t pending_dx;
+    int32_t pending_dy;
     struct wa_config cfg;
 };
 
@@ -94,20 +109,36 @@ static void wa_finish_config(struct wa_config *cfg) {
     cfg->crc = wa_calc_crc(cfg);
 }
 
-static bool wa_validate_fields(const struct wa_config *cfg) {
-    if (cfg->mode > 2) {
-        return false;
-    }
-    if (cfg->threshold1 > WA_MAX_THRESHOLD || cfg->threshold2 > WA_MAX_THRESHOLD) {
-        return false;
-    }
-    if ((int64_t)cfg->gain1_q16 <= 0 || (int64_t)cfg->gain1_q16 > WA_MAX_GAIN_Q16) {
-        return false;
-    }
-    if ((int64_t)cfg->gain2_q16 <= 0 || (int64_t)cfg->gain2_q16 > WA_MAX_GAIN_Q16) {
-        return false;
+static bool wa_gain_valid(uint32_t gain_q16) {
+    return (int64_t)gain_q16 >= WA_MIN_GAIN_Q16 && (int64_t)gain_q16 <= WA_MAX_GAIN_Q16;
+}
+
+static bool wa_curve_valid(const struct wa_config *cfg) {
+    for (int i = 0; i < WA_CURVE_POINTS; i++) {
+        if (!wa_gain_valid(cfg->curve_gain_q16[i])) {
+            return false;
+        }
+        if (cfg->curve_x[i] > WA_MAX_SPEED) {
+            return false;
+        }
+        if (i > 0 && cfg->curve_x[i] <= cfg->curve_x[i - 1]) {
+            return false;
+        }
     }
     return true;
+}
+
+static bool wa_validate_fields(const struct wa_config *cfg) {
+    if (cfg->mode > 3) {
+        return false;
+    }
+    if (cfg->threshold1 > WA_MAX_SPEED || cfg->threshold2 > WA_MAX_SPEED) {
+        return false;
+    }
+    if (!wa_gain_valid(cfg->gain1_q16) || !wa_gain_valid(cfg->gain2_q16)) {
+        return false;
+    }
+    return wa_curve_valid(cfg);
 }
 
 static bool wa_validate_stored(const struct wa_config *cfg) {
@@ -121,12 +152,22 @@ static bool wa_validate_stored(const struct wa_config *cfg) {
 }
 
 static void wa_defaults(struct wa_config *cfg) {
+    static const uint32_t default_x[WA_CURVE_POINTS] = {0, 2, 8, 25, 60};
+    static const uint32_t default_gain[WA_CURVE_POINTS] = {
+        (uint32_t)(1.00 * 65536), (uint32_t)(1.00 * 65536), (uint32_t)(1.30 * 65536),
+        (uint32_t)(2.00 * 65536), (uint32_t)(3.00 * 65536),
+    };
+
     memset(cfg, 0, sizeof(*cfg));
     cfg->mode = 1;
     cfg->threshold1 = 6;
     cfg->threshold2 = 10;
-    cfg->gain1_q16 = 2 << 16; /* 2.00x, Windows DoMouseAccel default */
-    cfg->gain2_q16 = 2 << 16; /* 2.00x, cumulative 4.00x */
+    cfg->gain1_q16 = 2 << 16;
+    cfg->gain2_q16 = 2 << 16;
+    for (int i = 0; i < WA_CURVE_POINTS; i++) {
+        cfg->curve_x[i] = default_x[i];
+        cfg->curve_gain_q16[i] = default_gain[i];
+    }
     wa_finish_config(cfg);
 }
 
@@ -183,6 +224,81 @@ static int wa_settings_load_cb(const char *name, size_t len, settings_read_cb re
 SETTINGS_STATIC_HANDLER_DEFINE(wa_cfg, "wa", NULL, wa_settings_load_cb, NULL, NULL);
 
 /* ------------------------------------------------------------------------- */
+/* Mathematics                                                               */
+/* ------------------------------------------------------------------------- */
+
+static uint32_t wa_isqrt64(uint64_t value) {
+    uint64_t root = 0;
+    uint64_t bit = 1ULL << 62;
+
+    while (bit > value) {
+        bit >>= 2;
+    }
+    while (bit != 0) {
+        if (value >= root + bit) {
+            value -= root + bit;
+            root = (root >> 1) + bit;
+        } else {
+            root >>= 1;
+        }
+        bit >>= 2;
+    }
+    return (uint32_t)root;
+}
+
+/* Q16.16 multiply with a per-axis remainder so 1.5x on 1 count still adds up. */
+static int32_t wa_scale(int32_t value, uint32_t gain_q16, int32_t *remainder) {
+    int64_t scaled = (int64_t)value * (int64_t)gain_q16 + *remainder;
+    int64_t whole = scaled >> 16;
+
+    if (whole > 32767) {
+        *remainder = 0;
+        return 32767;
+    }
+    if (whole < -32767) {
+        *remainder = 0;
+        return -32767;
+    }
+
+    *remainder = (int32_t)(scaled - (whole << 16));
+    return (int32_t)whole;
+}
+
+/*
+ * Five-point gain curve.  Linear in between, eased with smoothstep so the
+ * slope goes to zero at every knot; the last point is the saturation value.
+ */
+static uint32_t wa_curve_gain(const struct wa_config *cfg, uint32_t speed) {
+    if (speed <= cfg->curve_x[0]) {
+        return cfg->curve_gain_q16[0];
+    }
+
+    for (int i = 1; i < WA_CURVE_POINTS; i++) {
+        if (speed > cfg->curve_x[i]) {
+            continue;
+        }
+
+        uint32_t span = cfg->curve_x[i] - cfg->curve_x[i - 1];
+        uint32_t t = (uint32_t)(((uint64_t)(speed - cfg->curve_x[i - 1]) << 16) / span);
+        uint32_t t2 = (uint32_t)(((uint64_t)t * t) >> 16);
+        uint32_t eased = (uint32_t)(((uint64_t)t2 * (3ULL * 65536 - 2ULL * t)) >> 16);
+        int64_t from = cfg->curve_gain_q16[i - 1];
+        int64_t to = cfg->curve_gain_q16[i];
+        int64_t gain = from + (((to - from) * (int64_t)eased) >> 16);
+
+        if (gain < WA_MIN_GAIN_Q16) {
+            gain = WA_MIN_GAIN_Q16;
+        }
+        if (gain > WA_MAX_GAIN_Q16) {
+            gain = WA_MAX_GAIN_Q16;
+        }
+        return (uint32_t)gain;
+    }
+
+    return cfg->curve_gain_q16[WA_CURVE_POINTS - 1];
+}
+
+/* ------------------------------------------------------------------------- */
 /* Input processor                                                           */
 /* ------------------------------------------------------------------------- */
 
@@ -209,25 +325,7 @@ static void wa_refresh_config(struct wa_state *st) {
     st->cfg_gen = seq;
 }
 
-/* Q16.16 multiply with a per-axis remainder so 1.5x on 1 count still adds up. */
-static int32_t wa_scale(int32_t value, uint32_t gain_q16, int32_t *remainder) {
-    int64_t scaled = (int64_t)value * (int64_t)gain_q16 + *remainder;
-    int64_t whole = scaled >> 16;
-
-    if (whole > 32767) {
-        *remainder = 0;
-        return 32767;
-    }
-    if (whole < -32767) {
-        *remainder = 0;
-        return -32767;
-    }
-
-    *remainder = (int32_t)(scaled - (whole << 16));
-    return (int32_t)whole;
-}
-
-/* One axis, thresholds compared against the original (pre-gain) delta. */
+/* Mode 1 / 2: one axis, thresholds compared against the original delta. */
 static int32_t wa_accel_axis(const struct wa_config *cfg, int32_t delta, int32_t *remainder) {
     int32_t magnitude;
 
@@ -244,6 +342,25 @@ static int32_t wa_accel_axis(const struct wa_config *cfg, int32_t delta, int32_t
         delta = wa_scale(delta, cfg->gain2_q16, remainder);
     }
     return delta;
+}
+
+/* Mode 3: one gain for the whole vector, applied to both axes. */
+static int wa_apply_curve(struct wa_state *st, int32_t dx, int32_t dy) {
+    uint64_t magnitude2 = (uint64_t)((int64_t)dx * dx) + (uint64_t)((int64_t)dy * dy);
+    uint32_t speed = wa_isqrt64(magnitude2);
+    uint32_t gain = wa_curve_gain(&st->cfg, speed);
+    int32_t sx = wa_scale(dx, gain, &st->rem_x);
+    int32_t sy = wa_scale(dy, gain, &st->rem_y);
+
+    if (sx == 0 && sy == 0) {
+        return ZMK_INPUT_PROC_STOP;
+    }
+
+    zmk_hid_mouse_movement_set((int16_t)sx, (int16_t)sy);
+    zmk_endpoint_send_mouse_report();
+    zmk_hid_mouse_movement_set(0, 0);
+
+    return ZMK_INPUT_PROC_STOP;
 }
 
 static int wa_handle_event(const struct device *dev, struct input_event *event, uint32_t param1,
@@ -267,13 +384,38 @@ static int wa_handle_event(const struct device *dev, struct input_event *event, 
         return ZMK_INPUT_PROC_CONTINUE;
     }
 
-    if (event->code == INPUT_REL_X) {
-        event->value = wa_accel_axis(&st->cfg, event->value, &st->rem_x);
-    } else {
-        event->value = wa_accel_axis(&st->cfg, event->value, &st->rem_y);
+    if (st->cfg.mode != 3) {
+        if (event->code == INPUT_REL_X) {
+            event->value = wa_accel_axis(&st->cfg, event->value, &st->rem_x);
+        } else {
+            event->value = wa_accel_axis(&st->cfg, event->value, &st->rem_y);
+        }
+        return ZMK_INPUT_PROC_CONTINUE;
     }
 
-    return ZMK_INPUT_PROC_CONTINUE;
+    /* Mode 3: collect both axes of this report, then emit one report. */
+    if (event->code == INPUT_REL_X) {
+        st->pending_dx = CLAMP(event->value, -32767, 32767);
+        st->have_x = true;
+    } else {
+        st->pending_dy = CLAMP(event->value, -32767, 32767);
+        st->have_y = true;
+    }
+    event->value = 0;
+
+    if (!event->sync) {
+        return ZMK_INPUT_PROC_CONTINUE;
+    }
+
+    {
+        int32_t dx = st->have_x ? st->pending_dx : 0;
+        int32_t dy = st->have_y ? st->pending_dy : 0;
+
+        st->have_x = false;
+        st->have_y = false;
+
+        return wa_apply_curve(st, dx, dy);
+    }
 }
 
 static const struct zmk_input_processor_driver_api wa_driver_api = {
@@ -315,30 +457,36 @@ static void wa_put_int(int64_t value) {
     }
 }
 
-/* Print a Q16.16 gain as a plain decimal with up to 3 fractional digits. */
+/* Print a Q16.16 gain as a decimal with up to 6 fractional digits. */
 static void wa_put_gain(uint32_t gain_q16) {
+    static const uint32_t pow10[6] = {100000, 10000, 1000, 100, 10, 1};
+    char digits[6];
     uint64_t whole = gain_q16 >> 16;
-    uint64_t frac = ((uint64_t)(gain_q16 & 0xFFFF) * 1000 + 32768) >> 16;
+    uint64_t frac = ((uint64_t)(gain_q16 & 0xFFFF) * 1000000 + 32768) >> 16;
+    int length = 6;
 
-    if (frac >= 1000) {
+    if (frac >= 1000000) {
         whole++;
-        frac -= 1000;
+        frac = 0;
     }
 
     wa_put_int((int64_t)whole);
-    if (frac != 0) {
-        char digits[4];
-        digits[0] = '.';
-        digits[1] = (char)('0' + (frac / 100) % 10);
-        digits[2] = (char)('0' + (frac / 10) % 10);
-        digits[3] = (char)('0' + frac % 10);
-        for (int i = 3; i > 1 && digits[i] == '0'; i--) {
-            digits[i] = '\0';
-        }
-        wa_puts(digits);
+    if (frac == 0) {
+        return;
+    }
+
+    for (int i = 0; i < 6; i++) {
+        digits[i] = (char)('0' + (uint8_t)((frac / pow10[i]) % 10));
+    }
+    while (length > 1 && digits[length - 1] == '0') {
+        length--;
+    }
+
+    uart_poll_out(wa_uart, '.');
+    for (int i = 0; i < length; i++) {
+        uart_poll_out(wa_uart, digits[i]);
     }
 }
-
 static void wa_print_config(void) {
     struct wa_config cfg;
 
@@ -359,6 +507,14 @@ static void wa_print_config(void) {
     wa_put_gain(cfg.gain1_q16);
     wa_puts(" ");
     wa_put_gain(cfg.gain2_q16);
+
+    for (int i = 0; i < WA_CURVE_POINTS; i++) {
+        wa_puts(" ");
+        wa_put_int(cfg.curve_x[i]);
+        wa_puts(" ");
+        wa_put_gain(cfg.curve_gain_q16[i]);
+    }
+
     wa_puts("\r\n");
 }
 
@@ -427,7 +583,7 @@ static bool wa_parse_gain(const char **cursor, uint32_t *out) {
     }
 
     uint64_t value = (integer << 16) + (fraction << 16) / scale;
-    if (value <= 0 || (int64_t)value > WA_MAX_GAIN_Q16) {
+    if (value < WA_MIN_GAIN_Q16 || (int64_t)value > WA_MAX_GAIN_Q16) {
         return false;
     }
     *out = (uint32_t)value;
@@ -435,7 +591,7 @@ static bool wa_parse_gain(const char **cursor, uint32_t *out) {
     return true;
 }
 
-static int wa_parse_set(const char *line, struct wa_config *out) {
+static int wa_parse_set(const char *line, struct wa_config *cfg) {
     const char *p = line + 3; /* after "SET" */
     int32_t mode;
     int32_t threshold1;
@@ -444,10 +600,8 @@ static int wa_parse_set(const char *line, struct wa_config *out) {
     uint32_t gain2;
 
     if (!wa_parse_int(&p, &mode) || !wa_parse_int(&p, &threshold1) ||
-        !wa_parse_int(&p, &threshold2)) {
-        return -EINVAL;
-    }
-    if (!wa_parse_gain(&p, &gain1) || !wa_parse_gain(&p, &gain2)) {
+        !wa_parse_int(&p, &threshold2) || !wa_parse_gain(&p, &gain1) ||
+        !wa_parse_gain(&p, &gain2)) {
         return -EINVAL;
     }
 
@@ -456,22 +610,58 @@ static int wa_parse_set(const char *line, struct wa_config *out) {
         return -EINVAL;
     }
 
-    if (mode < 0 || mode > 2 || threshold1 < 0 || threshold1 > (int32_t)WA_MAX_THRESHOLD ||
-        threshold2 < 0 || threshold2 > (int32_t)WA_MAX_THRESHOLD) {
+    if (mode < 0 || mode > 3 || threshold1 < 0 || (uint32_t)threshold1 > WA_MAX_SPEED ||
+        threshold2 < 0 || (uint32_t)threshold2 > WA_MAX_SPEED) {
         return -EINVAL;
     }
 
-    struct wa_config cfg;
-
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.mode = (uint8_t)mode;
-    cfg.threshold1 = (uint32_t)threshold1;
-    cfg.threshold2 = (uint32_t)threshold2;
-    cfg.gain1_q16 = gain1;
-    cfg.gain2_q16 = gain2;
-    wa_finish_config(&cfg);
-    *out = cfg;
+    cfg->mode = (uint8_t)mode;
+    cfg->threshold1 = (uint32_t)threshold1;
+    cfg->threshold2 = (uint32_t)threshold2;
+    cfg->gain1_q16 = gain1;
+    cfg->gain2_q16 = gain2;
     return 0;
+}
+
+static int wa_parse_curve(const char *line, struct wa_config *cfg) {
+    const char *p = line + 5; /* after "CURVE" */
+
+    for (int i = 0; i < WA_CURVE_POINTS; i++) {
+        int32_t x;
+        uint32_t gain;
+
+        if (!wa_parse_int(&p, &x) || x < 0 || (uint32_t)x > WA_MAX_SPEED) {
+            return -EINVAL;
+        }
+        if (!wa_parse_gain(&p, &gain)) {
+            return -EINVAL;
+        }
+        if (i > 0 && (uint32_t)x <= cfg->curve_x[i - 1]) {
+            return -EINVAL;
+        }
+        cfg->curve_x[i] = (uint32_t)x;
+        cfg->curve_gain_q16[i] = gain;
+    }
+
+    wa_skip_spaces(&p);
+    if (*p != '\0') {
+        return -EINVAL;
+    }
+    return 0;
+}
+
+static void wa_commit(struct wa_config *cfg) {
+    wa_finish_config(cfg);
+    if (!wa_validate_fields(cfg)) {
+        wa_puts("ERR range\r\n");
+        return;
+    }
+    if (wa_save_config(cfg) < 0) {
+        wa_puts("ERR save\r\n");
+        return;
+    }
+    wa_publish(cfg);
+    wa_puts("OK\r\n");
 }
 
 static void wa_process_line(char *line) {
@@ -482,7 +672,7 @@ static void wa_process_line(char *line) {
     if (!strcmp(line, "PING")) {
         wa_puts("PONG\r\n");
     } else if (!strcmp(line, "INFO")) {
-        wa_puts("UFA-WINACCEL 2 2 65535\r\n");
+        wa_puts("UFA-WINACCEL 3 3 65535\r\n");
     } else if (!strcmp(line, "GET")) {
         wa_print_config();
     } else if (!strcmp(line, "SAVE")) {
@@ -507,18 +697,31 @@ static void wa_process_line(char *line) {
         }
     } else if (!strncmp(line, "SET ", 4)) {
         struct wa_config cfg;
-        int rc = wa_parse_set(line, &cfg);
 
-        if (rc < 0) {
-            wa_puts("ERR range\r\n");
-        } else if (wa_save_config(&cfg) < 0) {
-            wa_puts("ERR save\r\n");
-        } else {
-            wa_publish(&cfg);
-            wa_puts("OK\r\n");
+        if (!wa_snapshot(&cfg)) {
+            wa_puts("ERR busy\r\n");
+            return;
         }
+        if (wa_parse_set(line, &cfg) < 0) {
+            wa_puts("ERR range\r\n");
+            return;
+        }
+        wa_commit(&cfg);
+    } else if (!strncmp(line, "CURVE ", 6)) {
+        struct wa_config cfg;
+
+        if (!wa_snapshot(&cfg)) {
+            wa_puts("ERR busy\r\n");
+            return;
+        }
+        if (wa_parse_curve(line, &cfg) < 0) {
+            wa_puts("ERR range\r\n");
+            return;
+        }
+        wa_commit(&cfg);
     } else if (!strcmp(line, "HELP")) {
-        wa_puts("PING | INFO | GET | SET <mode> <t1> <t2> <gain1> <gain2> | SAVE | RESET\r\n");
+        wa_puts("PING | INFO | GET | SET <mode> <t1> <t2> <g1> <g2> | "
+                "CURVE <x0> <g0> ... <x4> <g4> | SAVE | RESET\r\n");
     } else {
         wa_puts("ERR cmd\r\n");
     }
@@ -535,7 +738,7 @@ static void wa_cmd_thread(void *unused1, void *unused2, void *unused3) {
     while (!device_is_ready(wa_uart)) {
         k_msleep(100);
     }
-    wa_puts("UFA-WINACCEL 2 ready\r\n");
+    wa_puts("UFA-WINACCEL 3 ready\r\n");
 
     while (1) {
         uint8_t ch;
