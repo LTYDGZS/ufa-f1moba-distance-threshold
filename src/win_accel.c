@@ -5,15 +5,15 @@
  *
  * Threshold rule keeps the Windows structure, with custom multipliers:
  *
- *     if (|mag| > T1) {
+ *     if (|delta| > T1) {
  *         gain = M1;
  *         if (|mag| > T2 && mousespeed == 2)
  *             gain = M2;               // M2 is a full replacement, not an extra x2
  *     }
  *
  * Differences from win32k:
- *   - mag = sqrt(dx*dx + dy*dy): one decision per report, one gain for both axes
- *     (a diagonal move no longer accelerates on one axis before the other).
+ *   - Strict per-axis: every X and Y report is compared and scaled on its own
+ *     |delta|, exactly as if DoMouseAccel() were called once per axis.
  *   - M1/M2 are runtime values, so 1.5x / 3.25x are possible.
  *   - No time transition: a threshold crossing takes effect on the next report.
  *   - Optional "mouseaccel" linear speed term:
@@ -59,8 +59,8 @@
 #include <stdint.h>
 #include <string.h>
 
-#define WA_MAGIC 0x57414336u /* "WAC6" */
-#define WA_VERSION 6
+#define WA_MAGIC 0x57414337u /* "WAC7" */
+#define WA_VERSION 7
 #define WA_MAX_LINE 160
 #define WA_MAX_THRESHOLD 1000000000u
 #define WA_MAX_GAIN_Q16 ((int64_t)65535 << 16)
@@ -89,13 +89,9 @@ struct wa_config {
 struct wa_state {
     uint32_t cfg_gen;
     bool ts_valid;
-    uint64_t last_ts_us;
+    uint64_t last_sync_us;
     int32_t rem_x;
     int32_t rem_y;
-    bool have_x;
-    bool have_y;
-    int32_t pending_dx;
-    int32_t pending_dy;
     struct wa_config cfg;
 };
 
@@ -299,30 +295,20 @@ static int32_t wa_extra_gain(const struct wa_config *cfg, uint32_t magnitudes, u
     return (int32_t)extra;
 }
 
-static int wa_apply(struct wa_state *st, int32_t dx, int32_t dy) {
+static int32_t wa_apply_axis(struct wa_state *st, int32_t delta, int32_t *remainder,
+                             uint64_t dt_us) {
     const struct wa_config *cfg = &st->cfg;
-    uint64_t now = wa_now_us();
-    uint64_t dt;
-
-    if (!st->ts_valid) {
-        st->ts_valid = true;
-        dt = 1000;
-    } else {
-        dt = now - st->last_ts_us;
-    }
-    st->last_ts_us = now;
-    dt = CLAMP(dt, WA_DT_MIN_US, WA_DT_MAX_US);
-
-    uint32_t magnitude = wa_isqrt64((int64_t)dx * dx + (int64_t)dy * dy);
+    int32_t magnitude = delta < 0 ? -delta : delta;
+    int32_t gain_q16;
 
     if (magnitude < cfg->min_move) {
-        magnitude = 0;
+        return delta;
     }
 
-    int32_t gain_q16 = wa_threshold_gain(cfg, magnitude);
+    gain_q16 = wa_threshold_gain(cfg, (uint32_t)magnitude);
 
-    if (cfg->mousespeed != 0 && cfg->accel_ppb != 0) {
-        int32_t extra = wa_extra_gain(cfg, magnitude, dt);
+    if (cfg->accel_ppb != 0) {
+        int32_t extra = wa_extra_gain(cfg, (uint32_t)magnitude, dt_us);
 
         gain_q16 = (int32_t)(((int64_t)gain_q16 * extra) >> 16);
     }
@@ -333,16 +319,7 @@ static int wa_apply(struct wa_state *st, int32_t dx, int32_t dy) {
         gain_q16 = (int32_t)WA_MAX_GAIN_Q16;
     }
 
-    int32_t out_x = wa_scale(dx, gain_q16, &st->rem_x);
-    int32_t out_y = wa_scale(dy, gain_q16, &st->rem_y);
-
-    if (out_x != 0 || out_y != 0) {
-        zmk_hid_mouse_movement_set((int16_t)out_x, (int16_t)out_y);
-        zmk_endpoint_send_mouse_report();
-        zmk_hid_mouse_movement_set(0, 0);
-    }
-
-    return ZMK_INPUT_PROC_STOP;
+    return wa_scale(delta, gain_q16, remainder);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -374,6 +351,13 @@ static void wa_refresh_config(struct wa_state *st) {
     st->rem_y = 0;
 }
 
+/*
+ * Strict per-axis, per-event processing: each X or Y report carries its own
+ * |delta|, is compared against T1/T2 on its own, and is scaled with its own
+ * gain.  A diagonal movement can therefore accelerate on one axis before the
+ * other (a circle drawn fast becomes an ellipse); that is the accepted cost of
+ * matching win32k's per-axis DoMouseAccel() instead of a unified vector.
+ */
 static int wa_handle_event(const struct device *dev, struct input_event *event, uint32_t param1,
                            uint32_t param2, struct zmk_input_processor_state *state) {
     ARG_UNUSED(dev);
@@ -392,33 +376,32 @@ static int wa_handle_event(const struct device *dev, struct input_event *event, 
     wa_refresh_config(st);
 
     if (st->cfg.mousespeed == 0) {
-        st->have_x = false;
-        st->have_y = false;
         return ZMK_INPUT_PROC_CONTINUE;
     }
+
+    uint64_t now = wa_now_us();
+    uint64_t dt;
+
+    if (!st->ts_valid) {
+        st->ts_valid = true;
+        st->last_sync_us = now;
+        dt = 1000;
+    } else {
+        dt = now - st->last_sync_us;
+    }
+    dt = CLAMP(dt, WA_DT_MIN_US, WA_DT_MAX_US);
 
     if (event->code == INPUT_REL_X) {
-        st->pending_dx = CLAMP(event->value, -32767, 32767);
-        st->have_x = true;
+        event->value = wa_apply_axis(st, CLAMP(event->value, -32767, 32767), &st->rem_x, dt);
     } else {
-        st->pending_dy = CLAMP(event->value, -32767, 32767);
-        st->have_y = true;
-    }
-    event->value = 0;
-
-    if (!event->sync) {
-        return ZMK_INPUT_PROC_CONTINUE;
+        event->value = wa_apply_axis(st, CLAMP(event->value, -32767, 32767), &st->rem_y, dt);
     }
 
-    {
-        int32_t dx = st->have_x ? st->pending_dx : 0;
-        int32_t dy = st->have_y ? st->pending_dy : 0;
-
-        st->have_x = false;
-        st->have_y = false;
-
-        return wa_apply(st, dx, dy);
+    if (event->sync) {
+        st->last_sync_us = now;
     }
+
+    return ZMK_INPUT_PROC_CONTINUE;
 }
 
 static const struct zmk_input_processor_driver_api wa_driver_api = {
@@ -728,7 +711,7 @@ static void wa_process_line(char *line) {
     if (!strcmp(line, "PING")) {
         wa_puts("PONG\r\n");
     } else if (!strcmp(line, "INFO")) {
-        wa_puts("UFA-WINACCEL 6 3 1000000000\r\n");
+        wa_puts("UFA-WINACCEL 7 3 1000000000\r\n");
     } else if (!strcmp(line, "GET")) {
         wa_print_config();
     } else if (!strcmp(line, "SAVE")) {
