@@ -1,37 +1,40 @@
 /*
- * UFA mouse acceleration - discrete gears with hysteresis and a time transition
+ * UFA mouse acceleration - Windows DoMouseAccel thresholds, unified XY
  *
  * SPDX-License-Identifier: MIT
  *
- * Design (deliberately NOT a continuous curve):
+ * Threshold rule is the Windows one, unchanged in structure:
  *
- *   - One vector speed per report: v = sqrt(dx^2 + dy^2) / dt, dt from the
- *     kernel tick counter (nRF52840: 32768 Hz -> ~30.5 us resolution).
- *   - A discrete gear is selected by comparing v against per-gear up/down
- *     thresholds.  up[i] > down[i] gives hysteresis, so a gear cannot
- *     chatter around its boundary.
- *   - Gear changes are stepped in time, not instant:
- *       transition_from   = multiplier actually in effect right now
- *       transition_start  = now
- *       transition_target = new gear multiplier
- *       over transition_ms the effective multiplier moves with smoothstep
- *       s(t) = t*t*(3 - 2t), t = clamp((now-start)/duration, 0, 1).
- *   - If the target changes before the transition finishes, the transition is
- *     re-based on the CURRENT effective multiplier (never the old target), so
- *     the gain never jumps backwards.
- *   - The same effective multiplier scales both axes -> direction preserved.
- *   - Output clamping is the only other processing; no extra smoothing.
+ *     if (|delta| > T1) {
+ *         delta *= 2;
+ *         if (|delta| > T2 && gMouseSpeed == 2)
+ *             delta *= 2;                 // 4x total
+ *     }
  *
- * Windows "enhance pointer precision" MUST be off (MouseSpeed = 0), otherwise
- * the OS applies a second non-linear mapping on top of this one.  The config
- * tool refuses to write while Windows acceleration is enabled.
+ * Two deliberate differences from win32k:
+ *
+ *   1. The comparison value is the length of the whole vector,
+ *      mag = sqrt(dx*dx + dy*dy), computed once per report, and the resulting
+ *      multiplier is applied to BOTH axes.  Windows decides per axis, which
+ *      makes a diagonal movement accelerate on one axis before the other and
+ *      turns circles into ellipses; one decision + one multiplier keeps the
+ *      direction intact.
+ *
+ *   2. The multiplier change is spread over transition_ms with
+ *      smoothstep(t) = t*t*(3-2t), t = clamp((now-start)/duration, 0, 1),
+ *      so the (intentionally discrete) threshold step does not hit in one
+ *      report.  transition_ms = 0 means the original hard switch.
+ *      A second change during a transition re-bases on the multiplier that is
+ *      actually in effect, never on the previous target.
+ *
+ * Windows "enhance pointer precision" MUST be off (MouseSpeed = 0): the config
+ * tool refuses to write while it is enabled.
  *
  * USB CDC protocol (115200 8N1, one command per line):
  *   PING
  *   INFO
  *   GET
- *   CONF <mode> <n> <transition_ms> <session_gap_ms> <min_move>
- *        <m0> <m1> <up1> <down1> ... <mN-1> <upN-1> <downN-1>
+ *   CONF <enabled> <speed_mode> <t1> <t2> <transition_ms> <gap_ms> <min_move>
  *   SAVE
  *   RESET
  *   BOOT
@@ -62,28 +65,22 @@
 #include <stdint.h>
 #include <string.h>
 
-#define WA_MAGIC 0x57414334u /* "WAC4" */
-#define WA_VERSION 4
-#define WA_MAX_LINE 200
-#define WA_MAX_GEARS 4
-#define WA_MAX_MULT_Q16 ((int64_t)65535 << 16)
-
-/* dt clamp for the speed estimate (us). */
-#define WA_DT_MIN_US 200ULL
-#define WA_DT_MAX_US 20000ULL
+#define WA_MAGIC 0x57414335u /* "WAC5" */
+#define WA_VERSION 5
+#define WA_MAX_LINE 128
+#define WA_MAX_THRESHOLD 1000000000u
 
 struct wa_config {
     uint32_t magic;
     uint16_t version;
-    uint8_t mode; /* 0 off, 1 gear acceleration */
-    uint8_t ngears;
+    uint8_t enabled;    /* 0 = passthrough */
+    uint8_t speed_mode; /* gMouseSpeed: 1 = T1 only, 2 = T1 + T2 */
+    uint32_t threshold1;
+    uint32_t threshold2;
     uint16_t transition_ms;
     uint16_t session_gap_ms;
     uint16_t min_move;
     uint16_t reserved;
-    uint32_t mult_q16[WA_MAX_GEARS];   /* gain per gear */
-    uint32_t up_speed[WA_MAX_GEARS];   /* counts/s to enter this gear (i >= 1) */
-    uint32_t down_speed[WA_MAX_GEARS]; /* counts/s to leave this gear */
     uint32_t crc;
 };
 
@@ -91,7 +88,6 @@ struct wa_state {
     uint32_t cfg_gen;
     bool ts_valid;
     uint64_t last_ts_us;
-    uint8_t gear;
     bool trans_on;
     int32_t trans_from_q16;
     int32_t trans_to_q16;
@@ -125,15 +121,11 @@ static void wa_finish_config(struct wa_config *cfg) {
     cfg->crc = wa_calc_crc(cfg);
 }
 
-static bool wa_gain_valid(uint32_t gain_q16) {
-    return gain_q16 >= 256 && (int64_t)gain_q16 <= WA_MAX_MULT_Q16;
-}
-
 static bool wa_validate_fields(const struct wa_config *cfg) {
-    if (cfg->mode > 1) {
+    if (cfg->enabled > 1 || cfg->speed_mode < 1 || cfg->speed_mode > 2) {
         return false;
     }
-    if (cfg->ngears < 2 || cfg->ngears > WA_MAX_GEARS) {
+    if (cfg->threshold1 > WA_MAX_THRESHOLD || cfg->threshold2 > WA_MAX_THRESHOLD) {
         return false;
     }
     if (cfg->transition_ms > 1000 || cfg->session_gap_ms < 10 || cfg->session_gap_ms > 5000) {
@@ -141,25 +133,6 @@ static bool wa_validate_fields(const struct wa_config *cfg) {
     }
     if (cfg->min_move > 100) {
         return false;
-    }
-    for (int i = 0; i < cfg->ngears; i++) {
-        if (!wa_gain_valid(cfg->mult_q16[i])) {
-            return false;
-        }
-    }
-    for (int i = 1; i < cfg->ngears; i++) {
-        if (cfg->up_speed[i] == 0 || cfg->down_speed[i] == 0) {
-            return false;
-        }
-        if (cfg->down_speed[i] >= cfg->up_speed[i]) {
-            return false; /* hysteresis must be positive */
-        }
-        if (i > 1) {
-            if (cfg->up_speed[i] <= cfg->up_speed[i - 1] ||
-                cfg->down_speed[i] <= cfg->down_speed[i - 1]) {
-                return false;
-            }
-        }
     }
     return true;
 }
@@ -175,21 +148,14 @@ static bool wa_validate_stored(const struct wa_config *cfg) {
 }
 
 static void wa_defaults(struct wa_config *cfg) {
-    static const uint32_t mult[WA_MAX_GEARS] = {65536, 98304, 144179, 196608};
-    static const uint32_t up[WA_MAX_GEARS] = {0, 7000, 24000, 58000};
-    static const uint32_t down[WA_MAX_GEARS] = {0, 4500, 16000, 40000};
-
     memset(cfg, 0, sizeof(*cfg));
-    cfg->mode = 1;
-    cfg->ngears = WA_MAX_GEARS;
-    cfg->transition_ms = 60;
+    cfg->enabled = 1;
+    cfg->speed_mode = 2;
+    cfg->threshold1 = 6;
+    cfg->threshold2 = 10;
+    cfg->transition_ms = 50;
     cfg->session_gap_ms = 50;
     cfg->min_move = 1;
-    for (int i = 0; i < WA_MAX_GEARS; i++) {
-        cfg->mult_q16[i] = mult[i];
-        cfg->up_speed[i] = up[i];
-        cfg->down_speed[i] = down[i];
-    }
     wa_finish_config(cfg);
 }
 
@@ -299,13 +265,27 @@ static int32_t wa_scale(int32_t value, int32_t gain_q16, int32_t *remainder) {
 /* ------------------------------------------------------------------------- */
 
 static void wa_reset_motion(struct wa_state *st, const struct wa_config *cfg) {
-    st->gear = 0;
-    st->actual_q16 = (int32_t)cfg->mult_q16[0];
+    st->actual_q16 = 65536;
     st->trans_on = false;
     st->trans_from_q16 = st->actual_q16;
     st->trans_to_q16 = st->actual_q16;
     st->rem_x = 0;
     st->rem_y = 0;
+    ARG_UNUSED(cfg);
+}
+
+/* Windows DoMouseAccel, but the threshold value is the vector length. */
+static int32_t wa_target_gain(const struct wa_config *cfg, uint32_t magnitude) {
+    if (!cfg->enabled || magnitude == 0) {
+        return 65536;
+    }
+    if (cfg->threshold1 > 0 && magnitude > cfg->threshold1) {
+        if (cfg->speed_mode == 2 && cfg->threshold2 > 0 && magnitude > cfg->threshold2) {
+            return 4 << 16;
+        }
+        return 2 << 16;
+    }
+    return 65536;
 }
 
 static int wa_apply(struct wa_state *st, int32_t dx, int32_t dy) {
@@ -320,40 +300,21 @@ static int wa_apply(struct wa_state *st, int32_t dx, int32_t dy) {
         dt = now - st->last_ts_us;
     }
     st->last_ts_us = now;
-    if (dt == 0) {
-        dt = WA_DT_MIN_US;
-    }
-
-    if (dt > (uint64_t)cfg->session_gap_ms * 1000ULL) {
-        /* Long silence: this is a fresh movement, start from the base gear. */
-        wa_reset_motion(st, cfg);
-    }
-    dt = CLAMP(dt, WA_DT_MIN_US, WA_DT_MAX_US);
 
     uint32_t magnitude = wa_isqrt64((int64_t)dx * dx + (int64_t)dy * dy);
-    uint32_t speed = 0;
 
-    if (magnitude >= cfg->min_move) {
-        uint64_t v = (uint64_t)magnitude * 1000000ULL / dt;
-        speed = (uint32_t)MIN(v, (uint64_t)UINT32_MAX);
+    if (magnitude < cfg->min_move) {
+        magnitude = 0;
     }
 
-    uint8_t gear = st->gear;
+    int32_t target_q16 = wa_target_gain(cfg, magnitude);
 
-    while (gear + 1 < cfg->ngears && speed >= cfg->up_speed[gear + 1]) {
-        gear++;
-    }
-    while (gear > 0 && speed <= cfg->down_speed[gear]) {
-        gear--;
-    }
-    st->gear = gear;
-
-    int32_t target_q16 = (int32_t)cfg->mult_q16[gear];
-
-    /* ---- time transition layer ---- */
-    if (target_q16 != st->actual_q16) {
+    if (dt > (uint64_t)cfg->session_gap_ms * 1000ULL) {
+        /* Long silence: no reason to animate; adopt the new gain at once. */
+        st->actual_q16 = target_q16;
+        st->trans_on = false;
+    } else if (target_q16 != st->actual_q16) {
         if (!st->trans_on || target_q16 != st->trans_to_q16) {
-            /* Re-base on what is actually applied right now. */
             st->trans_from_q16 = st->actual_q16;
             st->trans_to_q16 = target_q16;
             st->trans_start_us = now;
@@ -366,10 +327,7 @@ static int wa_apply(struct wa_state *st, int32_t dx, int32_t dy) {
     if (st->trans_on) {
         uint64_t duration_us = (uint64_t)cfg->transition_ms * 1000ULL;
 
-        if (duration_us == 0) {
-            st->actual_q16 = st->trans_to_q16;
-            st->trans_on = false;
-        } else if (now - st->trans_start_us >= duration_us) {
+        if (duration_us == 0 || now - st->trans_start_us >= duration_us) {
             st->actual_q16 = st->trans_to_q16;
             st->trans_on = false;
         } else {
@@ -419,7 +377,6 @@ static void wa_refresh_config(struct wa_state *st) {
     }
     st->cfg = cfg;
     st->cfg_gen = seq;
-    /* New parameters: restart from the base gear with the new multipliers. */
     wa_reset_motion(st, &st->cfg);
 }
 
@@ -440,7 +397,7 @@ static int wa_handle_event(const struct device *dev, struct input_event *event, 
 
     wa_refresh_config(st);
 
-    if (st->cfg.mode == 0) {
+    if (!st->cfg.enabled) {
         st->have_x = false;
         st->have_y = false;
         return ZMK_INPUT_PROC_CONTINUE;
@@ -509,36 +466,6 @@ static void wa_put_int(int64_t value) {
     }
 }
 
-static void wa_put_gain(uint32_t gain_q16) {
-    static const uint32_t pow10[4] = {1000, 100, 10, 1};
-    char digits[4];
-    uint64_t whole = gain_q16 >> 16;
-    uint64_t frac = ((uint64_t)(gain_q16 & 0xFFFF) * 10000 + 32768) >> 16;
-    int length = 4;
-
-    if (frac >= 10000) {
-        whole++;
-        frac = 0;
-    }
-
-    wa_put_int((int64_t)whole);
-    if (frac == 0) {
-        return;
-    }
-
-    for (int i = 0; i < 4; i++) {
-        digits[i] = (char)('0' + (uint8_t)((frac / pow10[i]) % 10));
-    }
-    while (length > 1 && digits[length - 1] == '0') {
-        length--;
-    }
-
-    uart_poll_out(wa_uart, '.');
-    for (int i = 0; i < length; i++) {
-        uart_poll_out(wa_uart, digits[i]);
-    }
-}
-
 static void wa_print_config(void) {
     struct wa_config cfg;
 
@@ -550,27 +477,19 @@ static void wa_print_config(void) {
     wa_puts("CFG ");
     wa_put_int(WA_VERSION);
     wa_puts(" ");
-    wa_put_int(cfg.mode);
+    wa_put_int(cfg.enabled);
     wa_puts(" ");
-    wa_put_int(cfg.ngears);
+    wa_put_int(cfg.speed_mode);
+    wa_puts(" ");
+    wa_put_int(cfg.threshold1);
+    wa_puts(" ");
+    wa_put_int(cfg.threshold2);
     wa_puts(" ");
     wa_put_int(cfg.transition_ms);
     wa_puts(" ");
     wa_put_int(cfg.session_gap_ms);
     wa_puts(" ");
     wa_put_int(cfg.min_move);
-
-    for (int i = 0; i < cfg.ngears; i++) {
-        wa_puts(" ");
-        wa_put_gain(cfg.mult_q16[i]);
-        if (i > 0) {
-            wa_puts(" ");
-            wa_put_int(cfg.up_speed[i]);
-            wa_puts(" ");
-            wa_put_int(cfg.down_speed[i]);
-        }
-    }
-
     wa_puts("\r\n");
 }
 
@@ -603,90 +522,21 @@ static bool wa_parse_int(const char **cursor, int32_t *out) {
     return true;
 }
 
-static bool wa_parse_gain(const char **cursor, uint32_t *out) {
-    const char *p = *cursor;
-    uint64_t integer = 0;
-    uint64_t fraction = 0;
-    uint64_t scale = 1;
-
-    wa_skip_spaces(&p);
-    if (*p == '+') {
-        p++;
-    }
-    if (*p < '0' || *p > '9') {
-        return false;
-    }
-    while (*p >= '0' && *p <= '9') {
-        integer = integer * 10 + (uint64_t)(*p - '0');
-        if (integer > (WA_MAX_MULT_Q16 >> 16)) {
-            return false;
-        }
-        p++;
-    }
-    if (*p == '.') {
-        int digits = 0;
-        p++;
-        while (*p >= '0' && *p <= '9' && digits < 6) {
-            fraction = fraction * 10 + (uint64_t)(*p - '0');
-            scale *= 10;
-            digits++;
-            p++;
-        }
-        while (*p >= '0' && *p <= '9') {
-            p++;
-        }
-    }
-
-    uint64_t value = (integer << 16) + (fraction << 16) / scale;
-    if (value < 256 || (int64_t)value > WA_MAX_MULT_Q16) {
-        return false;
-    }
-    *out = (uint32_t)value;
-    *cursor = p;
-    return true;
-}
-
 static int wa_parse_conf(const char *line, struct wa_config *cfg) {
     const char *p = line + 4; /* after "CONF" */
-    int32_t mode;
-    int32_t ngears;
+    int32_t enabled;
+    int32_t speed_mode;
+    int32_t threshold1;
+    int32_t threshold2;
     int32_t transition_ms;
     int32_t session_gap_ms;
     int32_t min_move;
 
-    if (!wa_parse_int(&p, &mode) || !wa_parse_int(&p, &ngears) ||
+    if (!wa_parse_int(&p, &enabled) || !wa_parse_int(&p, &speed_mode) ||
+        !wa_parse_int(&p, &threshold1) || !wa_parse_int(&p, &threshold2) ||
         !wa_parse_int(&p, &transition_ms) || !wa_parse_int(&p, &session_gap_ms) ||
         !wa_parse_int(&p, &min_move)) {
         return -EINVAL;
-    }
-    if (mode < 0 || mode > 1 || ngears < 2 || ngears > WA_MAX_GEARS) {
-        return -EINVAL;
-    }
-
-    memset(cfg, 0, sizeof(*cfg));
-    cfg->mode = (uint8_t)mode;
-    cfg->ngears = (uint8_t)ngears;
-    cfg->transition_ms = (uint16_t)CLAMP(transition_ms, 0, 1000);
-    cfg->session_gap_ms = (uint16_t)CLAMP(session_gap_ms, 0, 5000);
-    cfg->min_move = (uint16_t)CLAMP(min_move, 0, 100);
-
-    for (int i = 0; i < ngears; i++) {
-        if (!wa_parse_gain(&p, &cfg->mult_q16[i])) {
-            return -EINVAL;
-        }
-        if (i > 0) {
-            int32_t up;
-            int32_t down;
-
-            if (!wa_parse_int(&p, &up) || !wa_parse_int(&p, &down)) {
-                return -EINVAL;
-            }
-            if (up <= 0 || down <= 0) {
-                return -EINVAL;
-            }
-            cfg->up_speed[i] = (uint32_t)up;
-            cfg->down_speed[i] = (uint32_t)down;
-        }
     }
 
     wa_skip_spaces(&p);
@@ -694,11 +544,28 @@ static int wa_parse_conf(const char *line, struct wa_config *cfg) {
         return -EINVAL;
     }
 
-    wa_finish_config(cfg);
-    if (!wa_validate_fields(cfg)) {
+    if (enabled < 0 || enabled > 1 || speed_mode < 1 || speed_mode > 2) {
         return -EINVAL;
     }
-    return 0;
+    if (threshold1 < 0 || (uint32_t)threshold1 > WA_MAX_THRESHOLD || threshold2 < 0 ||
+        (uint32_t)threshold2 > WA_MAX_THRESHOLD) {
+        return -EINVAL;
+    }
+    if (transition_ms < 0 || transition_ms > 1000 || session_gap_ms < 10 ||
+        session_gap_ms > 5000 || min_move < 0 || min_move > 100) {
+        return -EINVAL;
+    }
+
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->enabled = (uint8_t)enabled;
+    cfg->speed_mode = (uint8_t)speed_mode;
+    cfg->threshold1 = (uint32_t)threshold1;
+    cfg->threshold2 = (uint32_t)threshold2;
+    cfg->transition_ms = (uint16_t)transition_ms;
+    cfg->session_gap_ms = (uint16_t)session_gap_ms;
+    cfg->min_move = (uint16_t)min_move;
+    wa_finish_config(cfg);
+    return wa_validate_fields(cfg) ? 0 : -EINVAL;
 }
 
 static void wa_commit(struct wa_config *cfg) {
@@ -723,7 +590,7 @@ static void wa_process_line(char *line) {
     if (!strcmp(line, "PING")) {
         wa_puts("PONG\r\n");
     } else if (!strcmp(line, "INFO")) {
-        wa_puts("UFA-WINACCEL 4 4 65535\r\n");
+        wa_puts("UFA-WINACCEL 5 2 1000000000\r\n");
     } else if (!strcmp(line, "GET")) {
         wa_print_config();
     } else if (!strcmp(line, "SAVE")) {
@@ -770,8 +637,8 @@ static void wa_process_line(char *line) {
         sys_reboot(SYS_REBOOT_WARM);
 #endif
     } else if (!strcmp(line, "HELP")) {
-        wa_puts("PING | INFO | GET | CONF <mode> <n> <trans_ms> <gap_ms> <min_move> "
-                "<m0> <m1> <up1> <down1> ... | SAVE | RESET | BOOT\r\n");
+        wa_puts("PING | INFO | GET | CONF <enabled> <mode> <t1> <t2> <trans_ms> <gap_ms> "
+                "<min_move> | SAVE | RESET | BOOT\r\n");
     } else {
         wa_puts("ERR cmd\r\n");
     }
@@ -788,7 +655,7 @@ static void wa_cmd_thread(void *unused1, void *unused2, void *unused3) {
     while (!device_is_ready(wa_uart)) {
         k_msleep(100);
     }
-    wa_puts("UFA-WINACCEL 4 ready\r\n");
+    wa_puts("UFA-WINACCEL 5 ready\r\n");
 
     while (1) {
         uint8_t ch;
@@ -811,7 +678,7 @@ static void wa_cmd_thread(void *unused1, void *unused2, void *unused3) {
     }
 }
 
-K_THREAD_STACK_DEFINE(wa_cmd_stack, 2560);
+K_THREAD_STACK_DEFINE(wa_cmd_stack, 2048);
 static struct k_thread wa_cmd_thread_data;
 
 static int wa_cmd_start(void) {
