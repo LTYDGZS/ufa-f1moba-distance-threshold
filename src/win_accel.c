@@ -20,7 +20,7 @@
  *
  * CDC protocol:
  *   PING
- *   INFO    -> UFA-WINACCEL 32 1 2000000000
+ *   INFO    -> UFA-WINACCEL 33 1 2000000000
  *   GET     -> CFG 27 <enabled> <cap> <x0> <y0> ... <x4> <y4>
  *   CONF <enabled> <cap> <x0> <y0> ... <x4> <y4>   -> OK / ERR range
  *   SAVE / RESET / BOOT / HELP
@@ -51,8 +51,8 @@
 #include <stdint.h>
 #include <string.h>
 
-#define WA_MAGIC 0x5741435Au /* "WACZ" */
-#define WA_VERSION 32
+#define WA_MAGIC 0x57414430u /* "WAD0" */
+#define WA_VERSION 33
 #define WA_MAX_LINE 200
 #define WA_POINTS 5
 #define WA_MAX_VALUE 2000000000
@@ -436,14 +436,21 @@ static int wa_handle(const struct device *dev, struct input_event *event, uint32
         }
         /* global sensitivity */
         gain = (int32_t)(((int64_t)gain * st->cfg.sens_q16) >> 16);
-        /* maximum rate: only when the requested output speed would exceed the
-         * cap does the gain normalise back to the initial 1:1 speed; below the
-         * cap nothing is slowed down. */
+        /* maximum rate: whatever the requested output speed exceeds the cap by,
+         * the output falls back by the same amount (symmetric fold around the
+         * cap).  Below the cap nothing is slowed down. */
         if (st->cfg.max_gain_q16 > 0) {
             int64_t out_speed = ((int64_t)gain * (int32_t)v_q16) >> 16;
 
-            if (out_speed > (int64_t)st->cfg.max_gain_q16) {
-                gain = 65536;
+            if (out_speed > (int64_t)st->cfg.max_gain_q16 && v_q16 > 0) {
+                int64_t folded = (int64_t)st->cfg.max_gain_q16 -
+                                 (out_speed - (int64_t)st->cfg.max_gain_q16);
+                int64_t g = (folded << 16) / (int32_t)v_q16;
+
+                if (g < 65536) {
+                    g = 65536;
+                }
+                gain = (int32_t)g;
             }
         }
         if (gain < (int32_t)((5 << 16) / 100)) {
@@ -718,7 +725,7 @@ static void wa_line(char *line) {
     if (!strcmp(line, "PING")) {
         wa_puts("PONG\r\n");
     } else if (!strcmp(line, "INFO")) {
-        wa_puts("UFA-WINACCEL 32 1 2000000000\r\n");
+        wa_puts("UFA-WINACCEL 33 1 2000000000\r\n");
     } else if (!strcmp(line, "GET")) {
         wa_print_cfg();
     } else if (!strcmp(line, "SAVE")) {
@@ -778,7 +785,7 @@ static void wa_cmd_thread(void *a, void *b, void *c) {
     while (!device_is_ready(wa_uart)) {
         k_msleep(100);
     }
-    wa_puts("UFA-WINACCEL 32 ready\r\n");
+    wa_puts("UFA-WINACCEL 33 ready\r\n");
 
     while (1) {
         uint8_t ch;
