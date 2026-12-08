@@ -70,6 +70,9 @@ struct wa_config {
     uint8_t accel_mode; /* 0 off, 1 speed, 2 distance, 3 fixed */
     uint8_t nlevels;    /* 1..4 */
     uint8_t reserved;
+    uint32_t accel_q16;    /* acceleration */
+    uint32_t accel_scale;  /* acceleration_scale */
+    uint32_t accel_max_q16;/* acceleration_max */
     uint32_t threshold[WA_MAX_LEVELS];
     uint32_t mult_q16[WA_MAX_LEVELS];
     uint32_t curve_x[WA_POINTS];
@@ -126,6 +129,15 @@ static bool wa_validate_fields(const struct wa_config *cfg) {
     if (cfg->nlevels < 1 || cfg->nlevels > WA_MAX_LEVELS) {
         return false;
     }
+    if (cfg->accel_scale > WA_MAX_SPEED) {
+        return false;
+    }
+    if (cfg->accel_max_q16 < 65536 || (int64_t)cfg->accel_max_q16 > WA_MAX_MULT_Q16) {
+        return false;
+    }
+    if ((int64_t)cfg->accel_q16 > WA_MAX_MULT_Q16) {
+        return false;
+    }
     for (int i = 0; i < cfg->nlevels; i++) {
         if (cfg->threshold[i] > WA_MAX_SPEED) {
             return false;
@@ -166,6 +178,9 @@ static void wa_defaults(struct wa_config *cfg) {
     cfg->mode = 1;
     cfg->accel_mode = 0;
     cfg->nlevels = 2;
+    cfg->accel_q16 = 32768; /* 0.5 */
+    cfg->accel_scale = 10;
+    cfg->accel_max_q16 = 4 << 16;
     cfg->threshold[0] = 6;
     cfg->mult_q16[0] = 2 << 16;
     cfg->threshold[1] = 10;
@@ -330,15 +345,44 @@ static int64_t wa_curve_gain(const struct wa_config *cfg, uint32_t speed) {
 }
 
 /*
- * Multi-segment XP thresholds: the highest threshold crossed selects that
- * level's multiplier (replace, not multiply).
+ * Smooth acceleration layer (1 + acceleration * (x / acceleration_scale)),
+ * clamped to [1, acceleration_max].  Mode 3 is a constant multiplier.
  */
-static int64_t wa_accel_gain(const struct wa_config *cfg, uint64_t x) {
+static int64_t wa_smooth_gain(const struct wa_config *cfg, uint64_t x) {
+    int64_t gain;
+
     if (cfg->accel_mode == 0) {
         return 65536;
     }
     if (cfg->accel_mode == 3) {
-        return (int64_t)cfg->mult_q16[0];
+        gain = (int64_t)cfg->accel_q16;
+    } else {
+        if (cfg->accel_scale == 0) {
+            return 65536;
+        }
+        gain = 65536 + (int64_t)(((uint64_t)cfg->accel_q16 * x) / cfg->accel_scale);
+    }
+
+    if (gain < 65536) {
+        gain = 65536;
+    }
+    if (gain > (int64_t)cfg->accel_max_q16) {
+        gain = (int64_t)cfg->accel_max_q16;
+    }
+    if (gain > WA_MAX_MULT_Q16) {
+        gain = WA_MAX_MULT_Q16;
+    }
+    return gain;
+}
+
+/*
+ * Multi-segment XP thresholds, applied ON TOP of the smooth acceleration layer:
+ * the highest threshold crossed selects that level's multiplier (replace, not
+ * multiply).
+ */
+static int64_t wa_xp_gain(const struct wa_config *cfg, uint64_t x) {
+    if (cfg->accel_mode == 0) {
+        return 65536;
     }
     for (int i = cfg->nlevels - 1; i >= 0; i--) {
         if (cfg->threshold[i] > 0 && x > (uint64_t)cfg->threshold[i]) {
@@ -479,8 +523,11 @@ static int wa_handle_event(const struct device *dev, struct input_event *event, 
     }
 
     uint64_t accel_x = (st->cfg.accel_mode == 2) ? st->distance : magnitude;
-    int64_t accel_q16 = wa_accel_gain(&st->cfg, accel_x);
-    int64_t gain_q16 = (curve_q16 * accel_q16) >> 16;
+    int64_t smooth_q16 = wa_smooth_gain(&st->cfg, accel_x);
+    int64_t xp_q16 = wa_xp_gain(&st->cfg, accel_x);
+    int64_t gain_q16 = (curve_q16 * smooth_q16) >> 16;
+
+    gain_q16 = (gain_q16 * xp_q16) >> 16;
 
     if (magnitude > 0) {
         int64_t limit_q16 = ((int64_t)32767 << 16) / magnitude;
@@ -590,6 +637,12 @@ static void wa_print_config(void) {
     wa_put_int(cfg.accel_mode);
     wa_puts(" ");
     wa_put_int(cfg.nlevels);
+    wa_puts(" ");
+    wa_put_gain(cfg.accel_q16);
+    wa_puts(" ");
+    wa_put_int(cfg.accel_scale);
+    wa_puts(" ");
+    wa_put_gain(cfg.accel_max_q16);
 
     for (int i = 0; i < cfg.nlevels; i++) {
         wa_puts(" ");
@@ -683,9 +736,13 @@ static int wa_parse_conf(const char *line, struct wa_config *cfg) {
     int64_t mode;
     int64_t accel_mode;
     int64_t nlevels;
+    uint32_t accel;
+    int64_t accel_scale;
+    uint32_t accel_max;
 
     if (!wa_parse_int(&p, &mode) || !wa_parse_int(&p, &accel_mode) ||
-        !wa_parse_int(&p, &nlevels)) {
+        !wa_parse_int(&p, &nlevels) || !wa_parse_gain(&p, &accel) ||
+        !wa_parse_int(&p, &accel_scale) || !wa_parse_gain(&p, &accel_max)) {
         return -EINVAL;
     }
     if (mode < 0 || mode > 1 || accel_mode < 0 || accel_mode > 3 ||
@@ -697,6 +754,9 @@ static int wa_parse_conf(const char *line, struct wa_config *cfg) {
     cfg->mode = (uint8_t)mode;
     cfg->accel_mode = (uint8_t)accel_mode;
     cfg->nlevels = (uint8_t)nlevels;
+    cfg->accel_q16 = accel;
+    cfg->accel_scale = (uint32_t)accel_scale;
+    cfg->accel_max_q16 = accel_max;
 
     for (int i = 0; i < nlevels; i++) {
         int64_t t;
@@ -800,7 +860,7 @@ static void wa_process_line(char *line) {
         sys_reboot(SYS_REBOOT_WARM);
 #endif
     } else if (!strcmp(line, "HELP")) {
-        wa_puts("PING | INFO | GET | CONF <mode> <amode> <n> <t1> <m1> ... <x0> <g0> ... | "
+        wa_puts("PING | INFO | GET | CONF <mode> <amode> <n> <accel> <ascale> <amax> <t1> <m1> ... <x0> <g0> ... | "
                 "SAVE | RESET | BOOT\r\n");
     } else {
         wa_puts("ERR cmd\r\n");
