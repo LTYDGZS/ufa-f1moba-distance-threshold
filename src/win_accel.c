@@ -97,6 +97,8 @@ struct wa_state {
     bool have_y;
     int32_t dx;
     int32_t dy;
+    bool in_thr;
+    bool in_t2;
     struct wa_config cfg;
 };
 
