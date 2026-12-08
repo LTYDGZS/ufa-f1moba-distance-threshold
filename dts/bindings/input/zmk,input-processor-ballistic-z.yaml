@@ -1,0 +1,9 @@
+description: Asymmetric ballistic Z mapping (speed driven global scale)
+
+compatible: "zmk,input-processor-ballistic-z"
+
+properties:
+  "#input-processor-cells":
+    type: int
+    required: true
+    const: 0

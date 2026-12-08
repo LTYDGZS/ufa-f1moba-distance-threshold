@@ -13,3 +13,71 @@ config ZMK_INPUT_PROCESSOR_WIN_ACCEL_MAX_LISTENERS
     default 1
     range 1 8
     depends on ZMK_INPUT_PROCESSOR_WIN_ACCEL
+
+# Asymmetric ballistic Z mapping (speed -> global scale Z)
+config ZMK_INPUT_PROCESSOR_BALLISTIC_Z
+    bool "Asymmetric ballistic Z mapping"
+    default n
+    depends on ZMK_POINTING
+    help
+      Maintains a global scale Z from the physical report speed: fast flicks
+      raise Z, slow sustained motion lowers it, the middle band is a dead zone.
+      dx/dy are never modified.
+
+config ZMK_INPUT_PROCESSOR_BALLISTIC_Z_MAX_LISTENERS
+    int "Maximum number of ballistic-Z listeners"
+    default 1
+    range 1 8
+    depends on ZMK_INPUT_PROCESSOR_BALLISTIC_Z
+
+config ZMK_INPUT_PROCESSOR_BALLISTIC_Z_V_LOW_MILLI
+    int "V_LOW in 0.001 counts/ms"
+    default 3000
+    depends on ZMK_INPUT_PROCESSOR_BALLISTIC_Z
+
+config ZMK_INPUT_PROCESSOR_BALLISTIC_Z_V_HIGH_MILLI
+    int "V_HIGH in 0.001 counts/ms"
+    default 15000
+    depends on ZMK_INPUT_PROCESSOR_BALLISTIC_Z
+
+config ZMK_INPUT_PROCESSOR_BALLISTIC_Z_K_UP_MILLI
+    int "K_UP x1000 (small)"
+    default 500
+    depends on ZMK_INPUT_PROCESSOR_BALLISTIC_Z
+
+config ZMK_INPUT_PROCESSOR_BALLISTIC_Z_UP_RATE_MAX_MILLI
+    int "Z growth rate cap in 0.001 Z per second"
+    default 3000
+    depends on ZMK_INPUT_PROCESSOR_BALLISTIC_Z
+
+config ZMK_INPUT_PROCESSOR_BALLISTIC_Z_K_DOWN_MILLI
+    int "K_DOWN x1000 (large)"
+    default 2500
+    depends on ZMK_INPUT_PROCESSOR_BALLISTIC_Z
+
+config ZMK_INPUT_PROCESSOR_BALLISTIC_Z_K_DOWN_MAX_MILLI
+    int "K_DOWN ceiling x1000"
+    default 8000
+    depends on ZMK_INPUT_PROCESSOR_BALLISTIC_Z
+
+config ZMK_INPUT_PROCESSOR_BALLISTIC_Z_T_HOLD_MS
+    int "Slow motion hold before shrinking (ms)"
+    default 150
+    depends on ZMK_INPUT_PROCESSOR_BALLISTIC_Z
+
+config ZMK_INPUT_PROCESSOR_BALLISTIC_Z_Z_MIN_MILLI
+    int "Z minimum x1000"
+    default 250
+    depends on ZMK_INPUT_PROCESSOR_BALLISTIC_Z
+
+config ZMK_INPUT_PROCESSOR_BALLISTIC_Z_Z_MAX_MILLI
+    int "Z maximum x1000"
+    default 4000
+    depends on ZMK_INPUT_PROCESSOR_BALLISTIC_Z
+
+config ZMK_INPUT_PROCESSOR_BALLISTIC_Z_SHRINK_ENABLE
+    bool "Enable the shrinking side (slow motion lowers Z)"
+    default y
+    depends on ZMK_INPUT_PROCESSOR_BALLISTIC_Z
+    help
+      Turn this off to compare against a grow-only ballistic mapping.

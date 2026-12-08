@@ -101,6 +101,11 @@ static struct wa_state wa_states[CONFIG_ZMK_INPUT_PROCESSOR_WIN_ACCEL_MAX_LISTEN
 static volatile uint32_t g_tel_speed;
 static volatile uint32_t g_tel_gain_q16;
 
+#if IS_ENABLED(CONFIG_ZMK_INPUT_PROCESSOR_BALLISTIC_Z)
+extern uint32_t ballistic_z_value(void);
+extern uint32_t ballistic_z_speed(void);
+#endif
+
 K_MUTEX_DEFINE(wa_tx_mutex);
 
 /* ------------------------------------------------------------------------- */
@@ -922,6 +927,12 @@ static void wa_tel_thread(void *a, void *b, void *c) {
         wa_put_int(g_tel_speed);
         wa_puts(" ");
         wa_put_gain(g_tel_gain_q16);
+#if IS_ENABLED(CONFIG_ZMK_INPUT_PROCESSOR_BALLISTIC_Z)
+        wa_puts(" ");
+        wa_put_gain(ballistic_z_value());
+        wa_puts(" ");
+        wa_put_gain(ballistic_z_speed());
+#endif
         wa_puts("\r\n");
         k_mutex_unlock(&wa_tx_mutex);
     }
