@@ -58,8 +58,10 @@ int32_t zoom_state_step(void) { return zoom_published_step; }
 
 volatile struct ufa_zoom_params ufa_zoom_cfg = {
     .enabled = 1,
-    .x = {0, 6 << 16, 10 << 16, 20 << 16, 40 << 16},
-    .y = {1 << 16, 1 << 16, 2 << 16, 4 << 16, 6 << 16},
+    .grow_x = {0, 6 << 16, 10 << 16, 20 << 16, 40 << 16},
+    .grow_y = {1 << 16, 1 << 16, 2 << 16, 4 << 16, 6 << 16},
+    .shrink_x = {0, 6 << 16, 10 << 16, 20 << 16, 40 << 16},
+    .shrink_y = {1 << 16, 1 << 16, 3 << 15, 5 << 15, 4 << 16},
 };
 
 static uint32_t zoom_isqrt(uint64_t value) {
@@ -81,42 +83,41 @@ static uint32_t zoom_isqrt(uint64_t value) {
     return (uint32_t)root;
 }
 
-static int64_t zoom_tangent(const struct ufa_zoom_params *cfg, int i) {
+static int64_t zoom_tangent(const uint32_t *x, const uint32_t *y, int i) {
     int64_t dy;
     int64_t dx;
 
     if (i <= 0) {
-        dy = (int64_t)cfg->y[1] - (int64_t)cfg->y[0];
-        dx = (int64_t)cfg->x[1] - (int64_t)cfg->x[0];
+        dy = (int64_t)y[1] - (int64_t)y[0];
+        dx = (int64_t)x[1] - (int64_t)x[0];
     } else if (i >= ZOOM_POINTS - 1) {
-        dy = (int64_t)cfg->y[ZOOM_POINTS - 1] - (int64_t)cfg->y[ZOOM_POINTS - 2];
-        dx = (int64_t)cfg->x[ZOOM_POINTS - 1] - (int64_t)cfg->x[ZOOM_POINTS - 2];
+        dy = (int64_t)y[ZOOM_POINTS - 1] - (int64_t)y[ZOOM_POINTS - 2];
+        dx = (int64_t)x[ZOOM_POINTS - 1] - (int64_t)x[ZOOM_POINTS - 2];
     } else {
-        dy = (int64_t)cfg->y[i + 1] - (int64_t)cfg->y[i - 1];
-        dx = (int64_t)cfg->x[i + 1] - (int64_t)cfg->x[i - 1];
+        dy = (int64_t)y[i + 1] - (int64_t)y[i - 1];
+        dx = (int64_t)x[i + 1] - (int64_t)x[i - 1];
     }
     return dx > 0 ? (dy << 16) / dx : 0;
 }
 
-/* Cubic Hermite through the five points, clamped inside each segment. */
-static int32_t zoom_curve(const struct ufa_zoom_params *cfg, uint32_t v_q16) {
-    if (v_q16 <= cfg->x[0]) {
-        return (int32_t)cfg->y[0];
+static int32_t zoom_curve(const uint32_t *x, const uint32_t *y, uint32_t v_q16) {
+    if (v_q16 <= x[0]) {
+        return (int32_t)y[0];
     }
-    if (v_q16 >= cfg->x[ZOOM_POINTS - 1]) {
-        return (int32_t)cfg->y[ZOOM_POINTS - 1];
+    if (v_q16 >= x[ZOOM_POINTS - 1]) {
+        return (int32_t)y[ZOOM_POINTS - 1];
     }
 
     int i = 0;
 
-    while (i < ZOOM_POINTS - 2 && v_q16 >= cfg->x[i + 1]) {
+    while (i < ZOOM_POINTS - 2 && v_q16 >= x[i + 1]) {
         i++;
     }
 
-    int64_t x0 = cfg->x[i];
-    int64_t x1 = cfg->x[i + 1];
-    int64_t y0 = cfg->y[i];
-    int64_t y1 = cfg->y[i + 1];
+    int64_t x0 = x[i];
+    int64_t x1 = x[i + 1];
+    int64_t y0 = y[i];
+    int64_t y1 = y[i + 1];
     int64_t span = x1 - x0;
     int64_t t = ((int64_t)(v_q16 - x0) << 16) / span;
     int64_t t2 = (t * t) >> 16;
@@ -125,8 +126,8 @@ static int32_t zoom_curve(const struct ufa_zoom_params *cfg, uint32_t v_q16) {
     int64_t h10 = t3 - (2 * t2) + t;
     int64_t h01 = (-2 * t3) + (3 * t2);
     int64_t h11 = t3 - t2;
-    int64_t m0 = zoom_tangent(cfg, i);
-    int64_t m1 = zoom_tangent(cfg, i + 1);
+    int64_t m0 = zoom_tangent(x, y, i);
+    int64_t m1 = zoom_tangent(x, y, i + 1);
     int64_t out = (y0 * h00) >> 16;
 
     out += (y1 * h01) >> 16;
@@ -161,7 +162,16 @@ static void zoom_track(struct zoom_ctx *ctx, uint32_t v_q16, uint32_t dt_ms) {
         return;
     }
 
-    int32_t target = zoom_curve(cfg, v_q16);
+    int32_t grow = zoom_curve(cfg->grow_x, cfg->grow_y, v_q16);
+    int32_t shrink = zoom_curve(cfg->shrink_x, cfg->shrink_y, v_q16);
+    int32_t target = ctx->zoom_factor_q16;
+
+    if (ctx->zoom_factor_q16 < grow) {
+        target = grow; /* zoom in follows the grow curve */
+    } else if (ctx->zoom_factor_q16 > shrink) {
+        target = shrink; /* zoom out follows the shrink curve */
+    }
+
     int32_t diff = target - ctx->zoom_factor_q16;
 
     if (diff == 0) {
