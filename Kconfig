@@ -13,3 +13,84 @@ config ZMK_INPUT_PROCESSOR_WIN_ACCEL_MAX_LISTENERS
     default 1
     range 1 8
     depends on ZMK_INPUT_PROCESSOR_WIN_ACCEL
+
+# Speed driven asymmetric zoom factor state machine
+config ZMK_INPUT_PROCESSOR_ZOOM_STATE
+    bool "Speed driven zoom factor state machine"
+    default n
+    depends on ZMK_POINTING
+    help
+      Maintains a global Q16 zoom factor from the report speed, with explicit
+      IDLE / IN / OUT / LOCKOUT states, hysteresis and a cooldown.  It never
+      touches INPUT_REL_X/Y.
+
+config ZMK_INPUT_PROCESSOR_ZOOM_STATE_MAX_LISTENERS
+    int "Maximum number of zoom-state listeners"
+    default 1
+    range 1 8
+    depends on ZMK_INPUT_PROCESSOR_ZOOM_STATE
+
+config ZMK_INPUT_PROCESSOR_ZOOM_STATE_V_LOW_MILLI
+    int "V_LOW (0.001 counts/ms)"
+    default 3000
+    depends on ZMK_INPUT_PROCESSOR_ZOOM_STATE
+
+config ZMK_INPUT_PROCESSOR_ZOOM_STATE_V_HIGH_MILLI
+    int "V_HIGH (0.001 counts/ms)"
+    default 15000
+    depends on ZMK_INPUT_PROCESSOR_ZOOM_STATE
+
+config ZMK_INPUT_PROCESSOR_ZOOM_STATE_T_ENTER_IN_MS
+    int "T_ENTER_IN (ms above V_HIGH before ZOOM_IN)"
+    default 30
+    depends on ZMK_INPUT_PROCESSOR_ZOOM_STATE
+
+config ZMK_INPUT_PROCESSOR_ZOOM_STATE_T_ENTER_OUT_MS
+    int "T_ENTER_OUT (ms below V_LOW before ZOOM_OUT)"
+    default 200
+    depends on ZMK_INPUT_PROCESSOR_ZOOM_STATE
+
+config ZMK_INPUT_PROCESSOR_ZOOM_STATE_K_IN_MILLI
+    int "K_IN x1000"
+    default 500
+    depends on ZMK_INPUT_PROCESSOR_ZOOM_STATE
+
+config ZMK_INPUT_PROCESSOR_ZOOM_STATE_K_OUT_MILLI
+    int "K_OUT x1000 (> K_IN)"
+    default 2500
+    depends on ZMK_INPUT_PROCESSOR_ZOOM_STATE
+
+config ZMK_INPUT_PROCESSOR_ZOOM_STATE_ACCUM_FACTOR_MILLI
+    int "ACCUM_FACTOR x1000 per second of slow motion"
+    default 1000
+    depends on ZMK_INPUT_PROCESSOR_ZOOM_STATE
+
+config ZMK_INPUT_PROCESSOR_ZOOM_STATE_T_COOL_MS
+    int "T_COOL lockout (ms)"
+    default 150
+    depends on ZMK_INPUT_PROCESSOR_ZOOM_STATE
+
+config ZMK_INPUT_PROCESSOR_ZOOM_STATE_HYSTERESIS_MILLI
+    int "HYSTERESIS (0.001 counts/ms), must be > 0"
+    default 500
+    depends on ZMK_INPUT_PROCESSOR_ZOOM_STATE
+
+config ZMK_INPUT_PROCESSOR_ZOOM_STATE_MAX_RATE_IN_MILLI
+    int "MAX_RATE_IN (0.001 Z per second)"
+    default 3000
+    depends on ZMK_INPUT_PROCESSOR_ZOOM_STATE
+
+config ZMK_INPUT_PROCESSOR_ZOOM_STATE_ZF_MIN_MILLI
+    int "ZF_MIN (0.001)"
+    default 500
+    depends on ZMK_INPUT_PROCESSOR_ZOOM_STATE
+
+config ZMK_INPUT_PROCESSOR_ZOOM_STATE_ZF_MAX_MILLI
+    int "ZF_MAX (0.001)"
+    default 4000
+    depends on ZMK_INPUT_PROCESSOR_ZOOM_STATE
+
+config ZMK_INPUT_PROCESSOR_ZOOM_STATE_ALPHA_MILLI
+    int "Low-pass ALPHA (0.001)"
+    default 400
+    depends on ZMK_INPUT_PROCESSOR_ZOOM_STATE

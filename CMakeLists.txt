@@ -3,3 +3,6 @@ zephyr_library()
 zephyr_library_sources_ifdef(CONFIG_ZMK_INPUT_PROCESSOR_WIN_ACCEL
     src/win_accel.c
 )
+zephyr_library_sources_ifdef(CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE
+    src/zoom_state.c
+)

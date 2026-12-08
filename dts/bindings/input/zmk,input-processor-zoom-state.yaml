@@ -1,0 +1,12 @@
+description: Speed driven asymmetric zoom factor state machine
+
+compatible: "zmk,input-processor-zoom-state"
+
+properties:
+  "#input-processor-cells":
+    type: int
+    required: true
+    const: 0
+
+  track-remainders:
+    type: boolean

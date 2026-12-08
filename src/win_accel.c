@@ -96,7 +96,11 @@ static volatile uint32_t g_cfg_seq;
 static struct wa_state wa_states[CONFIG_ZMK_INPUT_PROCESSOR_WIN_ACCEL_MAX_LISTENERS];
 
 static volatile uint32_t g_tel_v;
-static volatile uint32_t g_zoom_factor_q16 = 1 << 16;
+static volatile int32_t g_zoom_factor_q16 = 1 << 16;
+#if IS_ENABLED(CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE)
+extern int32_t zoom_state_factor(void);
+extern int32_t zoom_state_step(void);
+#endif
 
 K_MUTEX_DEFINE(wa_tx_mutex);
 
@@ -699,6 +703,12 @@ static void wa_tel_thread(void *a, void *b, void *c) {
         wa_put_int(g_tel_v);
         wa_puts(" ");
         wa_put_q16(g_zoom_factor_q16);
+#if IS_ENABLED(CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE)
+        wa_puts(" ");
+        wa_put_q16((uint32_t)zoom_state_factor());
+        wa_puts(" ");
+        wa_put_int(zoom_state_step());
+#endif
         wa_puts("\r\n");
         k_mutex_unlock(&wa_tx_mutex);
     }

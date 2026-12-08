@@ -14,6 +14,11 @@
         #input-processor-cells = <0>;
     };
 
+    zoom_state: zoom_state {
+        compatible = "zmk,input-processor-zoom-state";
+        #input-processor-cells = <0>;
+    };
+
 
     vbatt: vbatt {
         compatible = "zmk,battery-voltage-divider";
