@@ -26,7 +26,7 @@
  *
  * CDC protocol (115200 8N1):
  *   PING
- *   INFO    -> UFA-WINACCEL 22 1 2000000000
+ *   INFO    -> UFA-WINACCEL 23 1 2000000000
  *   GET     -> CFG 21 <mode> <t1> <t2> <m1> <m2> <accel>
  *   CONF <mode> <t1> <t2> <m1> <m2> <accel>       -> OK / ERR range
  *   SAVE / RESET / BOOT / HELP
@@ -61,8 +61,8 @@
 #include <stdint.h>
 #include <string.h>
 
-#define WA_MAGIC 0x5741434Fu /* "WACO" */
-#define WA_VERSION 22
+#define WA_MAGIC 0x57414351u /* "WACQ" */
+#define WA_VERSION 23
 #define WA_MAX_LINE 160
 #define WA_MAX_VALUE 2000000000
 #define ZOOM_UNIT (1 << 16) /* zoom factor 1.0 */
@@ -70,12 +70,10 @@
 struct wa_config {
     uint32_t magic;
     uint16_t version;
-    uint8_t mode; /* 0 off, 1 single threshold, 2 double threshold */
-    uint8_t reserved;
-    uint32_t t1_q16;
-    uint32_t t2_q16;
-    uint32_t m1_q16;
-    uint32_t m2_q16;
+    uint8_t enabled;  /* 0 off, 1 on */
+    uint8_t nlevels;  /* 1..4 */
+    uint32_t thr_q16[4];
+    uint32_t mult_q16[4];
     uint32_t accel_q16; /* mouseaccel ramp / curve gain */
     uint32_t db_q16;    /* dead band around T1/T2 */
     uint32_t cap_q16;   /* per-report output cap in counts, 0 = off */
@@ -98,7 +96,7 @@ struct wa_state {
     int32_t dx;
     int32_t dy;
     bool in_thr;
-    bool in_t2;
+    uint8_t level_mask;
     struct wa_config cfg;
 };
 
@@ -132,17 +130,16 @@ static void wa_finish(struct wa_config *cfg) {
 }
 
 static bool wa_valid(const struct wa_config *cfg) {
-    if (cfg->mode > 2) {
+    if (cfg->enabled > 1 || cfg->nlevels < 1 || cfg->nlevels > 4) {
         return false;
     }
-    if (cfg->mode == 2 && (cfg->t2_q16 <= cfg->t1_q16)) {
-        return false;
-    }
-    if (cfg->mode == 1 && cfg->t1_q16 == 0) {
-        return false;
-    }
-    if (cfg->m1_q16 == 0 || cfg->m2_q16 == 0) {
-        return false;
+    for (int i = 0; i < cfg->nlevels; i++) {
+        if (cfg->mult_q16[i] == 0) {
+            return false;
+        }
+        if (i > 0 && cfg->thr_q16[i] < cfg->thr_q16[i - 1]) {
+            return false;
+        }
     }
     if (cfg->zoom_enabled > 1) {
         return false;
@@ -162,11 +159,12 @@ static bool wa_valid(const struct wa_config *cfg) {
 
 static void wa_defaults(struct wa_config *cfg) {
     memset(cfg, 0, sizeof(*cfg));
-    cfg->mode = 2;
-    cfg->t1_q16 = 6 << 16;  /* 6 counts/ms */
-    cfg->t2_q16 = 10 << 16; /* 10 counts/ms */
-    cfg->m1_q16 = 2 << 16;
-    cfg->m2_q16 = 4 << 16;
+    cfg->enabled = 1;
+    cfg->nlevels = 2;
+    cfg->thr_q16[0] = 6 << 16;
+    cfg->thr_q16[1] = 10 << 16;
+    cfg->mult_q16[0] = 2 << 16;
+    cfg->mult_q16[1] = 4 << 16;
     cfg->accel_q16 = 1 << 16; /* ramp factor 1.0 / ms */
     cfg->db_q16 = 1 << 16;    /* 1.0 counts/ms dead band */
     cfg->cap_q16 = 0;         /* no per-report cap by default */
@@ -355,18 +353,18 @@ static int32_t zoom_update(struct wa_state *st, const struct wa_config *cfg, uin
                            uint32_t dt_ms) {
     ARG_UNUSED(dt_ms);
 
-    const int32_t t1 = (int32_t)cfg->t1_q16;
     const int32_t db = (int32_t)cfg->db_q16;
+    const int32_t t0 = (int32_t)cfg->thr_q16[0];
     int32_t zf;
 
-    /* dead band around T1 so the two regions cannot chatter */
+    /* dead band between the curve region and the first threshold */
     if (!st->in_thr) {
-        if (v_q16 > t1 + db) {
+        if (v_q16 > t0 + db) {
             st->in_thr = true;
         }
-    } else if (v_q16 < t1 - db) {
+    } else if (v_q16 < t0 - db) {
         st->in_thr = false;
-        st->in_t2 = false;
+        st->level_mask = 0;
     }
 
     if (!st->in_thr) {
@@ -377,21 +375,28 @@ static int32_t zoom_update(struct wa_state *st, const struct wa_config *cfg, uin
         zf = 65536;
 #endif
     } else {
-        /* linear region: pure threshold, with a dead band around T2 too */
-        if (cfg->mode == 2) {
-            const int32_t t2 = (int32_t)cfg->t2_q16;
+        /* linear region: highest active threshold level wins, each with its own
+         * dead band so levels cannot chatter */
+        int best = -1;
 
-            if (!st->in_t2) {
-                if (v_q16 > t2 + db) {
-                    st->in_t2 = true;
+        for (int i = 0; i < cfg->nlevels; i++) {
+            bool active = (st->level_mask >> i) & 1;
+            const int32_t t = (int32_t)cfg->thr_q16[i];
+
+            if (!active) {
+                if (v_q16 > t + db) {
+                    active = true;
+                    st->level_mask |= (uint8_t)(1U << i);
                 }
-            } else if (v_q16 < t2 - db) {
-                st->in_t2 = false;
+            } else if (v_q16 < t - db) {
+                active = false;
+                st->level_mask &= (uint8_t)~(1U << i);
             }
-            zf = st->in_t2 ? (int32_t)cfg->m2_q16 : (int32_t)cfg->m1_q16;
-        } else {
-            zf = (int32_t)cfg->m1_q16;
+            if (active && i > best) {
+                best = i;
+            }
         }
+        zf = (int32_t)cfg->mult_q16[best >= 0 ? best : 0];
     }
 
     if (zf < 65536) {
@@ -581,21 +586,21 @@ static void wa_print_cfg(void) {
     wa_puts("CFG ");
     wa_put_int(WA_VERSION);
     wa_puts(" ");
-    wa_put_int(cfg.mode);
+    wa_put_int(cfg.enabled);
     wa_puts(" ");
-    wa_put_q16(cfg.t1_q16);
-    wa_puts(" ");
-    wa_put_q16(cfg.t2_q16);
-    wa_puts(" ");
-    wa_put_q16(cfg.m1_q16);
-    wa_puts(" ");
-    wa_put_q16(cfg.m2_q16);
+    wa_put_int(cfg.nlevels);
     wa_puts(" ");
     wa_put_q16(cfg.accel_q16);
     wa_puts(" ");
     wa_put_q16(cfg.db_q16);
     wa_puts(" ");
     wa_put_q16(cfg.cap_q16);
+    for (int i = 0; i < cfg.nlevels; i++) {
+        wa_puts(" ");
+        wa_put_q16(cfg.thr_q16[i]);
+        wa_puts(" ");
+        wa_put_q16(cfg.mult_q16[i]);
+    }
     wa_puts("\r\n");
 }
 
@@ -649,30 +654,45 @@ static bool wa_parse_num(const char **p, uint32_t *out) {
 
 static bool wa_parse_conf(const char *line, struct wa_config *cfg) {
     const char *p = line + 4;
-    uint32_t mode;
-    uint32_t t1, t2, m1, m2, accel, db, cap;
+    uint32_t enabled;
+    uint32_t nlevels;
+    uint32_t accel, db, cap;
 
-    if (!wa_parse_num(&p, &mode) || !wa_parse_num(&p, &t1) || !wa_parse_num(&p, &t2) ||
-        !wa_parse_num(&p, &m1) || !wa_parse_num(&p, &m2) || !wa_parse_num(&p, &accel) ||
-        !wa_parse_num(&p, &db) || !wa_parse_num(&p, &cap)) {
+    if (!wa_parse_num(&p, &enabled) || !wa_parse_num(&p, &nlevels) ||
+        !wa_parse_num(&p, &accel) || !wa_parse_num(&p, &db) || !wa_parse_num(&p, &cap)) {
         return false;
+    }
+    if ((enabled & 0xFFFF) != 0 || (nlevels & 0xFFFF) != 0) {
+        return false;
+    }
+    enabled >>= 16;
+    nlevels >>= 16;
+    if (nlevels < 1 || nlevels > 4) {
+        return false;
+    }
+
+    uint32_t thr[4] = {0};
+    uint32_t mult[4] = {0};
+
+    for (uint32_t i = 0; i < nlevels; i++) {
+        if (!wa_parse_num(&p, &thr[i]) || !wa_parse_num(&p, &mult[i])) {
+            return false;
+        }
     }
     wa_skip(&p);
-    if (*p != '\0' || (mode & 0xFFFF) != 0) {
+    if (*p != '\0') {
         return false;
     }
-    mode >>= 16;
-    if (mode > 2) {
-        return false;
-    }
-    cfg->mode = (uint8_t)mode;
-    cfg->t1_q16 = t1;
-    cfg->t2_q16 = t2;
-    cfg->m1_q16 = m1;
-    cfg->m2_q16 = m2;
+
+    cfg->enabled = (uint8_t)enabled;
+    cfg->nlevels = (uint8_t)nlevels;
     cfg->accel_q16 = accel;
     cfg->db_q16 = db;
     cfg->cap_q16 = cap;
+    for (int i = 0; i < 4; i++) {
+        cfg->thr_q16[i] = thr[i];
+        cfg->mult_q16[i] = mult[i];
+    }
     wa_finish(cfg);
     return wa_valid(cfg);
 }
@@ -698,7 +718,7 @@ static void wa_line(char *line) {
     if (!strcmp(line, "PING")) {
         wa_puts("PONG\r\n");
     } else if (!strcmp(line, "INFO")) {
-        wa_puts("UFA-WINACCEL 22 1 2000000000\r\n");
+        wa_puts("UFA-WINACCEL 23 1 2000000000\r\n");
     } else if (!strcmp(line, "ZGET")) {
         struct wa_config cfg;
 
@@ -809,7 +829,7 @@ static void wa_cmd_thread(void *a, void *b, void *c) {
     while (!device_is_ready(wa_uart)) {
         k_msleep(100);
     }
-    wa_puts("UFA-WINACCEL 22 ready\r\n");
+    wa_puts("UFA-WINACCEL 23 ready\r\n");
 
     while (1) {
         uint8_t ch;
