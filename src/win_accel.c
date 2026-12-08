@@ -928,10 +928,11 @@ static void wa_tel_thread(void *a, void *b, void *c) {
         wa_puts(" ");
         wa_put_gain(g_tel_gain_q16);
 #if IS_ENABLED(CONFIG_ZMK_INPUT_PROCESSOR_BALLISTIC_Z)
+        /* Z and v are milli-units, not Q16, so print them as plain integers. */
         wa_puts(" ");
-        wa_put_gain(ballistic_z_value());
+        wa_put_int(ballistic_z_value());
         wa_puts(" ");
-        wa_put_gain(ballistic_z_speed());
+        wa_put_int(ballistic_z_speed());
 #endif
         wa_puts("\r\n");
         k_mutex_unlock(&wa_tx_mutex);
