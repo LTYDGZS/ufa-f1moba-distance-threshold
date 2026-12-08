@@ -459,6 +459,14 @@ static int wa_handle(const struct device *dev, struct input_event *event, uint32
             }
         }
         st->prev_gain = gain;
+
+    /* staircase: quantise the gain to discrete levels */
+    if (st->cfg.step_q16 > 0) {
+        gain = (gain / (int32_t)st->cfg.step_q16) * (int32_t)st->cfg.step_q16;
+        if (gain < 65536) {
+            gain = 65536;
+        }
+    }
         if (gain < (int32_t)((5 << 16) / 100)) {
             gain = (int32_t)((5 << 16) / 100);
         }
