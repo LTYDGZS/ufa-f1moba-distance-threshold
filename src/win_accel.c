@@ -652,10 +652,13 @@ static void wa_line(char *line) {
             return;
         }
         for (int i = 0; i < 16; i++) {
-            if (!wa_parse_int(&p, &v[i])) {
+            uint32_t raw;
+
+            if (!wa_parse_num(&p, &raw)) {
                 ok = false;
                 break;
             }
+            v[i] = raw >> 16;
         }
         if (!ok || v[0] > 1) {
             wa_puts("ERR range\r\n");
