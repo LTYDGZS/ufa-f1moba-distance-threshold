@@ -107,6 +107,7 @@ static volatile int32_t g_zoom_factor_q16 = 1 << 16;
 #if IS_ENABLED(CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE)
 extern int32_t zoom_state_factor(void);
 extern int32_t zoom_state_step(void);
+extern int32_t zoom_state_map(uint32_t v_q16);
 #endif
 
 K_MUTEX_DEFINE(wa_tx_mutex);
@@ -347,7 +348,12 @@ static void zoom_reset(struct wa_state *st) { st->zoom_factor_q16 = ZOOM_UNIT; }
 static int32_t zoom_update(struct wa_state *st, const struct wa_config *cfg, uint32_t v_q16,
                            uint32_t dt_ms) {
     if (v_q16 < cfg->t1_q16) {
+        /* below the threshold the movement gain follows the curve table */
+#if IS_ENABLED(CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE)
+        st->zoom_factor_q16 = zoom_state_map(v_q16);
+#else
         zoom_reset(st);
+#endif
         return st->zoom_factor_q16;
     }
 

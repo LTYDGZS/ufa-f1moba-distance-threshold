@@ -60,6 +60,16 @@ static uint32_t lut_signature;
 int32_t zoom_state_factor(void) { return zoom_published_q16; }
 int32_t zoom_state_step(void) { return zoom_published_step; }
 
+/* Curve value for a given speed: used below the threshold by win_accel. */
+int32_t zoom_state_map(uint32_t v_q16) {
+    const struct ufa_zoom_params *cfg = (const struct ufa_zoom_params *)&ufa_zoom_cfg;
+
+    if (zoom_signature(cfg) != lut_signature) {
+        zoom_build_tables();
+    }
+    return zoom_lookup(lut_grow, v_q16);
+}
+
 volatile struct ufa_zoom_params ufa_zoom_cfg = {
     .enabled = 1,
     .grow_x = {0, 6 << 16, 10 << 16, 20 << 16, 40 << 16},
