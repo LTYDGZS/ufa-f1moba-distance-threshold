@@ -26,7 +26,7 @@
  *
  * CDC protocol (115200 8N1):
  *   PING
- *   INFO    -> UFA-WINACCEL 25 1 2000000000
+ *   INFO    -> UFA-WINACCEL 26 1 2000000000
  *   GET     -> CFG 21 <mode> <t1> <t2> <m1> <m2> <accel>
  *   CONF <mode> <t1> <t2> <m1> <m2> <accel>       -> OK / ERR range
  *   SAVE / RESET / BOOT / HELP
@@ -61,8 +61,8 @@
 #include <stdint.h>
 #include <string.h>
 
-#define WA_MAGIC 0x57414353u /* "WACS" */
-#define WA_VERSION 25
+#define WA_MAGIC 0x57414354u /* "WACT" */
+#define WA_VERSION 26
 #define WA_MAX_LINE 160
 #define WA_MAX_VALUE 2000000000
 #define ZOOM_UNIT (1 << 16) /* zoom factor 1.0 */
@@ -72,6 +72,7 @@ struct wa_config {
     uint16_t version;
     uint8_t enabled;  /* 0 off, 1 on */
     uint8_t nlevels;  /* 1..4 */
+    uint8_t reverse_mode; /* 0: linear then curve, 1: curve then linear */
     uint32_t thr_q16[4];
     uint32_t a_q16[4];  /* gain at the threshold */
     uint32_t b_q16[4];  /* gain at the high-speed end */
@@ -130,7 +131,7 @@ static void wa_finish(struct wa_config *cfg) {
 }
 
 static bool wa_valid(const struct wa_config *cfg) {
-    if (cfg->enabled > 1 || cfg->nlevels < 1 || cfg->nlevels > 4) {
+    if (cfg->enabled > 1 || cfg->reverse_mode > 1 || cfg->nlevels < 1 || cfg->nlevels > 4) {
         return false;
     }
     for (int i = 0; i < cfg->nlevels; i++) {
@@ -162,6 +163,7 @@ static void wa_defaults(struct wa_config *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     cfg->enabled = 1;
     cfg->nlevels = 2;
+    cfg->reverse_mode = 0;
     cfg->thr_q16[0] = 6 << 16;
     cfg->a_q16[0] = 2 << 16;
     cfg->b_q16[0] = 6 << 16;
@@ -364,6 +366,22 @@ static int32_t zoom_shape(int32_t t_q16, uint32_t shape) {
     }
 }
 
+static int32_t zoom_curve_gain(const struct wa_config *cfg, int level, uint32_t v_q16,
+                               int32_t ref_q16) {
+    const int32_t thr = (int32_t)cfg->thr_q16[level];
+    int64_t span = (int64_t)ref_q16 - thr;
+
+    if (span < (1 << 16)) {
+        span = 1 << 16;
+    }
+    int32_t t = (int32_t)CLAMP(((int64_t)((int32_t)v_q16 - thr) << 16) / span, 0, 65536);
+    int32_t shaped = zoom_shape(t, cfg->shape[level]);
+    int32_t a = (int32_t)cfg->a_q16[level];
+    int32_t b = (int32_t)cfg->b_q16[level];
+
+    return a + (int32_t)(((int64_t)(b - a) * shaped) >> 16);
+}
+
 static int32_t zoom_update(struct wa_state *st, const struct wa_config *cfg, uint32_t v_q16,
                            uint32_t dt_ms) {
     ARG_UNUSED(dt_ms);
@@ -372,8 +390,7 @@ static int32_t zoom_update(struct wa_state *st, const struct wa_config *cfg, uin
     const int32_t db_in = (int32_t)cfg->db_in_q16;
     const int32_t db_out = (int32_t)cfg->db_out_q16;
 
-    /* dead band between the two characteristic curves: linear region below,
-     * nonlinear curve region above, with separately adjustable enter/exit */
+    /* dead band between the two characteristic curves */
     if (!st->in_thr) {
         if (v_q16 > t0 + db_in) {
             st->in_thr = true;
@@ -386,46 +403,59 @@ static int32_t zoom_update(struct wa_state *st, const struct wa_config *cfg, uin
     }
 
     int32_t zf;
+    const int32_t REF = 40 << 16;
 
-    if (!st->in_thr) {
-        zf = 65536; /* linear characteristic: strict 1:1 */
-    } else {
-        int best = -1;
-
-        for (int i = 0; i < cfg->nlevels; i++) {
-            bool active = (st->level_mask >> i) & 1;
-            const int32_t t = (int32_t)cfg->thr_q16[i];
-
-            if (!active) {
-                if (v_q16 > t + db_in) {
-                    active = true;
-                    st->level_mask |= (uint8_t)(1U << i);
-                }
-            } else if (v_q16 < t - db_out) {
-                active = false;
-                st->level_mask &= (uint8_t)~(1U << i);
-            }
-            if (active && i > best) {
-                best = i;
-            }
-        }
-
-        if (best < 0) {
+    if (!cfg->reverse_mode) {
+        /* normal: linear curve first, then the threshold's nonlinear curve */
+        if (!st->in_thr) {
+#if IS_ENABLED(CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE)
+            zf = zoom_state_map(v_q16);
+#else
             zf = 65536;
+#endif
         } else {
-            const int32_t thr = (int32_t)cfg->thr_q16[best];
-            const int32_t REF = 40 << 16; /* curve spans threshold..40 counts/ms */
-            int64_t span = REF - thr;
+            int best = -1;
+
+            for (int i = 0; i < cfg->nlevels; i++) {
+                bool active = (st->level_mask >> i) & 1;
+                const int32_t t = (int32_t)cfg->thr_q16[i];
+
+                if (!active) {
+                    if (v_q16 > t + db_in) {
+                        active = true;
+                        st->level_mask |= (uint8_t)(1U << i);
+                    }
+                } else if (v_q16 < t - db_out) {
+                    active = false;
+                    st->level_mask &= (uint8_t)~(1U << i);
+                }
+                if (active && i > best) {
+                    best = i;
+                }
+            }
+            zf = (best < 0) ? 65536 : zoom_curve_gain(cfg, best, v_q16, REF);
+        }
+    } else {
+        /* reverse: the nonlinear curve opens the movement, then the linear
+         * (draggable) curve takes over past the threshold */
+        if (!st->in_thr) {
+            /* nonlinear from 0 up to the first threshold */
+            int64_t span = (int64_t)t0;
+            int32_t t;
+            int32_t a = (int32_t)cfg->a_q16[0];
+            int32_t b = (int32_t)cfg->b_q16[0];
 
             if (span < (1 << 16)) {
                 span = 1 << 16;
             }
-            int32_t t = (int32_t)CLAMP(((int64_t)(v_q16 - thr) << 16) / span, 0, 65536);
-            int32_t shaped = zoom_shape(t, cfg->shape[best]);
-            int32_t a = (int32_t)cfg->a_q16[best];
-            int32_t b = (int32_t)cfg->b_q16[best];
-
-            zf = a + (int32_t)(((int64_t)(b - a) * shaped) >> 16);
+            t = (int32_t)CLAMP(((int64_t)v_q16 << 16) / span, 0, 65536);
+            zf = a + (int32_t)(((int64_t)(b - a) * zoom_shape(t, cfg->shape[0])) >> 16);
+        } else {
+#if IS_ENABLED(CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE)
+            zf = zoom_state_map(v_q16);
+#else
+            zf = 65536;
+#endif
         }
     }
 
@@ -621,6 +651,8 @@ static void wa_print_cfg(void) {
     wa_puts(" ");
     wa_put_int(cfg.nlevels);
     wa_puts(" ");
+    wa_put_int(cfg.reverse_mode);
+    wa_puts(" ");
     wa_put_q16(cfg.db_in_q16);
     wa_puts(" ");
     wa_put_q16(cfg.db_out_q16);
@@ -689,18 +721,19 @@ static bool wa_parse_num(const char **p, uint32_t *out) {
 
 static bool wa_parse_conf(const char *line, struct wa_config *cfg) {
     const char *p = line + 4;
-    uint32_t enabled, nlevels, db_in, db_out, cap;
+    uint32_t enabled, nlevels, rev, db_in, db_out, cap;
 
     if (!wa_parse_num(&p, &enabled) || !wa_parse_num(&p, &nlevels) ||
-        !wa_parse_num(&p, &db_in) || !wa_parse_num(&p, &db_out) ||
-        !wa_parse_num(&p, &cap)) {
+        !wa_parse_num(&p, &rev) || !wa_parse_num(&p, &db_in) ||
+        !wa_parse_num(&p, &db_out) || !wa_parse_num(&p, &cap)) {
         return false;
     }
-    if ((enabled & 0xFFFF) != 0 || (nlevels & 0xFFFF) != 0) {
+    if ((enabled & 0xFFFF) != 0 || (nlevels & 0xFFFF) != 0 || (rev & 0xFFFF) != 0) {
         return false;
     }
     enabled >>= 16;
     nlevels >>= 16;
+    rev >>= 16;
     if (nlevels < 1 || nlevels > 4) {
         return false;
     }
@@ -723,6 +756,7 @@ static bool wa_parse_conf(const char *line, struct wa_config *cfg) {
 
     cfg->enabled = (uint8_t)enabled;
     cfg->nlevels = (uint8_t)nlevels;
+    cfg->reverse_mode = (uint8_t)rev;
     cfg->db_in_q16 = db_in;
     cfg->db_out_q16 = db_out;
     cfg->cap_q16 = cap;
@@ -757,7 +791,7 @@ static void wa_line(char *line) {
     if (!strcmp(line, "PING")) {
         wa_puts("PONG\r\n");
     } else if (!strcmp(line, "INFO")) {
-        wa_puts("UFA-WINACCEL 25 1 2000000000\r\n");
+        wa_puts("UFA-WINACCEL 26 1 2000000000\r\n");
     } else if (!strcmp(line, "ZGET")) {
         struct wa_config cfg;
 
@@ -860,7 +894,7 @@ static void wa_cmd_thread(void *a, void *b, void *c) {
     while (!device_is_ready(wa_uart)) {
         k_msleep(100);
     }
-    wa_puts("UFA-WINACCEL 25 ready\r\n");
+    wa_puts("UFA-WINACCEL 26 ready\r\n");
 
     while (1) {
         uint8_t ch;
