@@ -86,7 +86,7 @@ static volatile uint32_t g_cfg_seq;
 static struct wa_state wa_states[CONFIG_ZMK_INPUT_PROCESSOR_WIN_ACCEL_MAX_LISTENERS];
 
 static volatile uint32_t g_tel_v;
-static volatile uint32_t g_tel_gain;
+static volatile uint32_t g_tel_gain = 1 << 16;
 
 K_MUTEX_DEFINE(wa_tx_mutex);
 
