@@ -55,8 +55,8 @@
 #include <stdint.h>
 #include <string.h>
 
-#define WA_MAGIC 0x57414347u /* "WACG" */
-#define WA_VERSION 16
+#define WA_MAGIC 0x57414348u /* "WACH" */
+#define WA_VERSION 17
 #define WA_MAX_LINE 240
 #define WA_POINTS 5
 #define WA_MAX_LEVELS 4
@@ -454,6 +454,17 @@ static int wa_handle_event(const struct device *dev, struct input_event *event, 
     st->have_x = false;
     st->have_y = false;
 
+    /*
+     * A sync with no movement (button-only reports) must not run through the
+     * scaling path: the sub-count carry would round a lone 0.5 into a 1-count
+     * report, and the next empty sync would emit -1.  That produces a cursor
+     * that keeps twitching while the mouse is idle, which many games answer by
+     * leaving the pointer visible.  Leave the carry untouched and stay silent.
+     */
+    if (dx == 0 && dy == 0) {
+        return ZMK_INPUT_PROC_STOP;
+    }
+
     uint32_t magnitude = wa_isqrt64((int64_t)dx * dx + (int64_t)dy * dy);
     int64_t curve_q16 = wa_curve_gain(&st->cfg, magnitude);
 
@@ -742,7 +753,7 @@ static void wa_process_line(char *line) {
     if (!strcmp(line, "PING")) {
         wa_puts("PONG\r\n");
     } else if (!strcmp(line, "INFO")) {
-        wa_puts("UFA-WINACCEL 16 5 2000000000\r\n");
+        wa_puts("UFA-WINACCEL 17 5 2000000000\r\n");
     } else if (!strcmp(line, "GET")) {
         wa_print_config();
     } else if (!strcmp(line, "SAVE")) {
@@ -807,7 +818,7 @@ static void wa_cmd_thread(void *unused1, void *unused2, void *unused3) {
     while (!device_is_ready(wa_uart)) {
         k_msleep(100);
     }
-    wa_puts("UFA-WINACCEL 16 ready\r\n");
+    wa_puts("UFA-WINACCEL 17 ready\r\n");
 
     while (1) {
         uint8_t ch;
