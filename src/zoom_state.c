@@ -134,22 +134,25 @@ static void zoom_reset_ctx(struct zoom_ctx *ctx) {
     ctx->lockout_ms = 0;
 }
 
-static void zoom_step(struct zoom_ctx *ctx, uint32_t v_q16, bool moving, uint32_t dt_ms) {
+static void zoom_step(struct zoom_ctx *ctx, uint32_t v_raw_q16, bool moving, uint32_t dt_ms) {
     int32_t dz = 0;
 
     /* low pass */
-    int32_t v = ((int64_t)ZOOM_ALPHA * v_q16 + (int64_t)(1000 - ZOOM_ALPHA) * ctx->v_prev_q16) /
+    int32_t v = ((int64_t)ZOOM_ALPHA * v_raw_q16 + (int64_t)(1000 - ZOOM_ALPHA) * ctx->v_prev_q16) /
                 1000;
 
     ctx->v_prev_q16 = v;
 
+    /* ---- transitions only; the rate is computed after them so the very frame
+     * that enters a zoom state already produces dZ proportional to v ---- */
     switch (ctx->state) {
     case ZOOM_IDLE:
         if (v > ZOOM_V_HIGH) {
             ctx->enter_ms += dt_ms;
             ctx->out_ms = 0;
-            if (v > 2 * ZOOM_V_HIGH || ctx->enter_ms >=
-                                           CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE_T_ENTER_IN_MS) {
+            /* a single-frame spike skips the timer entirely */
+            if (v > (ZOOM_V_HIGH * 3) / 2 ||
+                ctx->enter_ms >= CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE_T_ENTER_IN_MS) {
                 ctx->state = ZOOM_IN;
                 ctx->enter_ms = 0;
             }
@@ -170,19 +173,6 @@ static void zoom_step(struct zoom_ctx *ctx, uint32_t v_q16, bool moving, uint32_
         if (v < ZOOM_V_HIGH - ZOOM_HYST) {
             ctx->state = ZOOM_LOCKOUT;
             ctx->lockout_ms = 0;
-            break;
-        }
-        dz = (int32_t)(((int64_t)CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE_K_IN_MILLI *
-                        (v - ZOOM_V_HIGH) * dt_ms) /
-                       1000000);
-        {
-            /* MAX_RATE_IN is milli-Z per second; convert to Q16 per frame */
-            int32_t cap = (int32_t)(((int64_t)CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE_MAX_RATE_IN_MILLI *
-                                     65536 * dt_ms) /
-                                    (1000LL * 1000LL));
-            if (dz > cap) {
-                dz = cap;
-            }
         }
         break;
 
@@ -190,20 +180,6 @@ static void zoom_step(struct zoom_ctx *ctx, uint32_t v_q16, bool moving, uint32_
         if (v > ZOOM_V_LOW + ZOOM_HYST || !moving) {
             ctx->state = ZOOM_LOCKOUT;
             ctx->lockout_ms = 0;
-            break;
-        }
-        ctx->out_ms += dt_ms;
-        {
-            uint64_t accel = 1000 +
-                             (uint64_t)CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE_ACCUM_FACTOR_MILLI *
-                                 ctx->out_ms / 1000;
-            int64_t d = ((int64_t)CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE_K_OUT_MILLI *
-                         (ZOOM_V_LOW - v) * dt_ms * accel) /
-                        (1000LL * 1000000LL);
-            if (d <= 0) {
-                d = 1;
-            }
-            dz = (int32_t)-d;
         }
         break;
 
@@ -216,6 +192,45 @@ static void zoom_step(struct zoom_ctx *ctx, uint32_t v_q16, bool moving, uint32_
             ctx->out_ms = 0;
         }
         break;
+    }
+
+    /* ---- rate: instantaneous v, amplified by ZOOM_GAIN ---- */
+    const int64_t zoom_gain = CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE_ZOOM_GAIN_MILLI;
+
+    if (ctx->state == ZOOM_IN) {
+        int64_t d = ((int64_t)CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE_K_IN_MILLI * zoom_gain *
+                     (v - ZOOM_V_HIGH) * dt_ms) /
+                    (1000LL * 1000000LL);
+        int64_t cap = ((int64_t)CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE_MAX_RATE_IN_MILLI * 65536 *
+                       dt_ms) /
+                      (1000LL * 1000LL);
+
+        if (d > cap) {
+            d = cap;
+        }
+        if (d <= 0) {
+            d = 1;
+        }
+        dz = (int32_t)d;
+    } else if (ctx->state == ZOOM_OUT) {
+        uint64_t accel = 1000 +
+                         (uint64_t)CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE_ACCUM_FACTOR_MILLI *
+                             ctx->out_ms / 1000;
+        int64_t d = ((int64_t)CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE_K_OUT_MILLI * zoom_gain *
+                     (ZOOM_V_LOW - v) * dt_ms * (int64_t)accel) /
+                    (1000LL * 1000LL * 1000000LL);
+        int64_t cap = ((int64_t)CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE_MAX_RATE_OUT_MILLI * 65536 *
+                       dt_ms) /
+                      (1000LL * 1000LL);
+
+        if (d > cap) {
+            d = cap;
+        }
+        if (d <= 0) {
+            d = 1;
+        }
+        dz = (int32_t)-d;
+        ctx->out_ms += dt_ms;
     }
 
     if (dz != 0) {
@@ -265,6 +280,11 @@ static int zoom_handle(const struct device *dev, struct input_event *event, uint
     ctx->last_us = now_us;
 
     uint32_t dt_ms = (uint32_t)MAX(1ULL, dt_us / 1000);
+
+    /* long gaps must not produce a single huge dZ */
+    if (dt_ms > 10) {
+        dt_ms = 10;
+    }
     uint32_t mag = zoom_isqrt((int64_t)dx * dx + (int64_t)dy * dy);
 
     /* v in Q16 counts/ms */

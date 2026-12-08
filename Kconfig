@@ -42,12 +42,12 @@ config ZMK_INPUT_PROCESSOR_ZOOM_STATE_V_HIGH_MILLI
 
 config ZMK_INPUT_PROCESSOR_ZOOM_STATE_T_ENTER_IN_MS
     int "T_ENTER_IN (ms above V_HIGH before ZOOM_IN)"
-    default 30
+    default 10
     depends on ZMK_INPUT_PROCESSOR_ZOOM_STATE
 
 config ZMK_INPUT_PROCESSOR_ZOOM_STATE_T_ENTER_OUT_MS
     int "T_ENTER_OUT (ms below V_LOW before ZOOM_OUT)"
-    default 200
+    default 20
     depends on ZMK_INPUT_PROCESSOR_ZOOM_STATE
 
 config ZMK_INPUT_PROCESSOR_ZOOM_STATE_K_IN_MILLI
@@ -77,7 +77,20 @@ config ZMK_INPUT_PROCESSOR_ZOOM_STATE_HYSTERESIS_MILLI
 
 config ZMK_INPUT_PROCESSOR_ZOOM_STATE_MAX_RATE_IN_MILLI
     int "MAX_RATE_IN (0.001 Z per second)"
-    default 3000
+    default 8000
+
+config ZMK_INPUT_PROCESSOR_ZOOM_STATE_MAX_RATE_OUT_MILLI
+    int "MAX_RATE_OUT (0.001 Z per second)"
+    default 16000
+
+config ZMK_INPUT_PROCESSOR_ZOOM_STATE_ZOOM_GAIN_MILLI
+    int "ZOOM_GAIN x1000"
+    default 2000
+    depends on ZMK_INPUT_PROCESSOR_ZOOM_STATE
+    help
+      Multiplies the zoom rate on top of the physical speed.  Value larger
+      than 1000 makes the zoom change more aggressive than the pointer
+      movement itself.  Default 2000 = 2.0x.
     depends on ZMK_INPUT_PROCESSOR_ZOOM_STATE
 
 config ZMK_INPUT_PROCESSOR_ZOOM_STATE_ZF_MIN_MILLI
