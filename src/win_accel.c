@@ -20,7 +20,7 @@
  *
  * CDC protocol:
  *   PING
- *   INFO    -> UFA-WINACCEL 37 1 2000000000
+ *   INFO    -> UFA-WINACCEL 38 1 2000000000
  *   GET     -> CFG 27 <enabled> <cap> <x0> <y0> ... <x4> <y4>
  *   CONF <enabled> <cap> <x0> <y0> ... <x4> <y4>   -> OK / ERR range
  *   SAVE / RESET / BOOT / HELP
@@ -51,8 +51,8 @@
 #include <stdint.h>
 #include <string.h>
 
-#define WA_MAGIC 0x57414434u /* "WAD4" */
-#define WA_VERSION 37
+#define WA_MAGIC 0x57414435u /* "WAD5" */
+#define WA_VERSION 38
 #define WA_MAX_LINE 200
 #define WA_POINTS 5
 #define WA_MAX_VALUE 2000000000
@@ -63,6 +63,7 @@ struct wa_config {
     uint16_t version;
     uint8_t enabled;
     uint8_t reserved;
+    uint32_t mode; /* 0 = curve mode, 1 = classic XP mode */
     uint32_t cap_q16;
     uint32_t split_q16; /* speed where the region changes */
     uint32_t slope_q16; /* gain per counts/ms in the linear region */
@@ -75,6 +76,10 @@ struct wa_config {
     uint32_t decay_thr1_q16; /* decay window start speed, 0 = none */
     uint32_t decay_thr2_q16; /* decay window end speed, 0 = none */
     uint32_t step_q16;     /* gain staircase step, 0 = smooth */
+    uint32_t xp_t1_q16;    /* XP mode threshold 1 */
+    uint32_t xp_t2_q16;    /* XP mode threshold 2 */
+    uint32_t xp_accel_q16; /* XP mode acceleration at/after threshold 2 */
+    uint32_t xp_speed_q16; /* XP mode multiplier above threshold 2 */
     uint32_t x[WA_POINTS];
     uint32_t y[WA_POINTS];
     uint32_t dx[WA_POINTS]; /* decay curve: speed */
@@ -120,7 +125,8 @@ static void wa_finish(struct wa_config *cfg) {
 }
 
 static bool wa_valid(const struct wa_config *cfg) {
-    if (cfg->enabled > 1 || cfg->reverse > 1 || cfg->decay_mode > 1 || cfg->sens_q16 == 0) {
+    if (cfg->enabled > 1 || cfg->mode > 1 || cfg->reverse > 1 || cfg->decay_mode > 1 ||
+        cfg->sens_q16 == 0) {
         return false;
     }
     if (cfg->split_q16 < cfg->x[0] || cfg->split_q16 > cfg->x[WA_POINTS - 1]) {
@@ -161,6 +167,10 @@ static void wa_defaults(struct wa_config *cfg) {
     cfg->decay_thr1_q16 = 0;
     cfg->decay_thr2_q16 = 0;
     cfg->step_q16 = 0;
+    cfg->xp_t1_q16 = 2 << 16;
+    cfg->xp_t2_q16 = 6 << 16;
+    cfg->xp_accel_q16 = 2 << 16;
+    cfg->xp_speed_q16 = 1 << 16;
     cfg->x[0] = 0;
     cfg->y[0] = 1 << 16;
     cfg->x[1] = 6 << 16;
@@ -442,7 +452,22 @@ static int wa_handle(const struct device *dev, struct input_event *event, uint32
     uint32_t v_q16 = (uint32_t)(((uint64_t)mag << 16) / dt_ms);
     int32_t gain;
 
-    if (!st->cfg.reverse) {
+    if (st->cfg.mode) {
+        /* classic XP mode: segmented threshold acceleration */
+        int32_t t1 = (int32_t)st->cfg.xp_t1_q16;
+        int32_t t2 = (int32_t)st->cfg.xp_t2_q16;
+        int32_t accel = (int32_t)st->cfg.xp_accel_q16;
+        int32_t speed = (int32_t)st->cfg.xp_speed_q16;
+
+        if ((int32_t)v_q16 <= t1) {
+            gain = 65536;
+        } else if (t2 <= t1 || (int32_t)v_q16 >= t2) {
+            gain = (int32_t)(((int64_t)accel * speed) >> 16);
+        } else {
+            gain = 65536 + (int32_t)(((int64_t)(accel - 65536) *
+                                      ((int32_t)v_q16 - t1)) / (t2 - t1));
+        }
+    } else if (!st->cfg.reverse) {
         /* forward: non-linear curve first, then the linear ramp */
         if (v_q16 < st->cfg.split_q16) {
             gain = wa_curve(&st->cfg, v_q16);
@@ -645,6 +670,8 @@ static void wa_print_cfg(void) {
     wa_puts("CFG ");
     wa_put_int(WA_VERSION);
     wa_puts(" ");
+    wa_put_int(cfg.mode);
+    wa_puts(" ");
     wa_put_int(cfg.enabled);
     wa_puts(" ");
     wa_put_q16(cfg.cap_q16);
@@ -676,6 +703,14 @@ static void wa_print_cfg(void) {
     wa_put_q16(cfg.decay_thr2_q16);
     wa_puts(" ");
     wa_put_q16(cfg.step_q16);
+    wa_puts(" ");
+    wa_put_q16(cfg.xp_t1_q16);
+    wa_puts(" ");
+    wa_put_q16(cfg.xp_t2_q16);
+    wa_puts(" ");
+    wa_put_q16(cfg.xp_accel_q16);
+    wa_puts(" ");
+    wa_put_q16(cfg.xp_speed_q16);
     for (int i = 0; i < WA_POINTS; i++) {
         wa_puts(" ");
         wa_put_q16(cfg.dx[i]);
@@ -741,13 +776,14 @@ static bool wa_parse_num(const char **p, uint32_t *out) {
 
 static bool wa_parse_conf(const char *line, struct wa_config *cfg) {
     const char *p = line + 4;
-    uint32_t enabled, cap, split, slope, rev, sens, max_gain, decay, dmod, dthr1, dthr2, stp;
+    uint32_t mode, enabled, cap, split, slope, rev, sens, max_gain, decay, dmod, dthr1, dthr2, stp;
+    uint32_t xp_t1, xp_t2, xp_accel, xp_speed;
     uint32_t rate_raw;
     bool rate_neg = false;
     uint32_t xs[WA_POINTS], ys[WA_POINTS];
     uint32_t dxs[WA_POINTS], dys[WA_POINTS];
 
-    if (!wa_parse_num(&p, &enabled) || !wa_parse_num(&p, &cap) ||
+    if (!wa_parse_num(&p, &mode) || !wa_parse_num(&p, &enabled) || !wa_parse_num(&p, &cap) ||
         !wa_parse_num(&p, &split) || !wa_parse_num(&p, &slope) ||
         !wa_parse_num(&p, &rev) || !wa_parse_num(&p, &sens)) {
         return false;
@@ -763,7 +799,12 @@ static bool wa_parse_conf(const char *line, struct wa_config *cfg) {
     if (!wa_parse_num(&p, &rate_raw) || !wa_parse_num(&p, &max_gain) ||
         !wa_parse_num(&p, &decay) || !wa_parse_num(&p, &dmod) ||
         !wa_parse_num(&p, &dthr1) || !wa_parse_num(&p, &dthr2) ||
-        !wa_parse_num(&p, &stp)) {
+        !wa_parse_num(&p, &stp) || !wa_parse_num(&p, &xp_t1) ||
+        !wa_parse_num(&p, &xp_t2) || !wa_parse_num(&p, &xp_accel) ||
+        !wa_parse_num(&p, &xp_speed)) {
+        return false;
+    }
+    if ((mode & 0xFFFF) != 0) {
         return false;
     }
     if ((dmod & 0xFFFF) != 0) {
@@ -786,6 +827,7 @@ static bool wa_parse_conf(const char *line, struct wa_config *cfg) {
     if (*p != '\0') {
         return false;
     }
+    cfg->mode = mode >> 16;
     cfg->enabled = (uint8_t)(enabled >> 16);
     cfg->cap_q16 = cap;
     cfg->split_q16 = split;
@@ -800,6 +842,10 @@ static bool wa_parse_conf(const char *line, struct wa_config *cfg) {
     cfg->decay_thr1_q16 = dthr1;
     cfg->decay_thr2_q16 = dthr2;
     cfg->step_q16 = stp;
+    cfg->xp_t1_q16 = xp_t1;
+    cfg->xp_t2_q16 = xp_t2;
+    cfg->xp_accel_q16 = xp_accel;
+    cfg->xp_speed_q16 = xp_speed;
     for (int i = 0; i < WA_POINTS; i++) {
         cfg->x[i] = xs[i];
         cfg->y[i] = ys[i];
@@ -831,7 +877,7 @@ static void wa_line(char *line) {
     if (!strcmp(line, "PING")) {
         wa_puts("PONG\r\n");
     } else if (!strcmp(line, "INFO")) {
-        wa_puts("UFA-WINACCEL 37 1 2000000000\r\n");
+        wa_puts("UFA-WINACCEL 38 1 2000000000\r\n");
     } else if (!strcmp(line, "GET")) {
         wa_print_cfg();
     } else if (!strcmp(line, "SAVE")) {
@@ -891,7 +937,7 @@ static void wa_cmd_thread(void *a, void *b, void *c) {
     while (!device_is_ready(wa_uart)) {
         k_msleep(100);
     }
-    wa_puts("UFA-WINACCEL 37 ready\r\n");
+    wa_puts("UFA-WINACCEL 38 ready\r\n");
 
     while (1) {
         uint8_t ch;
