@@ -26,7 +26,7 @@
  *
  * CDC protocol (115200 8N1):
  *   PING
- *   INFO    -> UFA-WINACCEL 21 1 2000000000
+ *   INFO    -> UFA-WINACCEL 22 1 2000000000
  *   GET     -> CFG 21 <mode> <t1> <t2> <m1> <m2> <accel>
  *   CONF <mode> <t1> <t2> <m1> <m2> <accel>       -> OK / ERR range
  *   SAVE / RESET / BOOT / HELP
@@ -151,6 +151,22 @@ static void wa_defaults(struct wa_config *cfg) {
     cfg->m1_q16 = 2 << 16;
     cfg->m2_q16 = 4 << 16;
     cfg->accel_q16 = 1 << 16; /* ramp factor 1.0 / ms */
+    cfg->zoom[0] = 1;      /* enabled */
+    cfg->zoom[1] = 2000;   /* zoom_gain */
+    cfg->zoom[2] = 3000;   /* v_low */
+    cfg->zoom[3] = 15000;  /* v_high */
+    cfg->zoom[4] = 500;    /* k_in */
+    cfg->zoom[5] = 2500;   /* k_out */
+    cfg->zoom[6] = 1000;   /* accum */
+    cfg->zoom[7] = 10;     /* t_in ms */
+    cfg->zoom[8] = 20;     /* t_out ms */
+    cfg->zoom[9] = 150;    /* t_cool ms */
+    cfg->zoom[10] = 500;   /* hysteresis */
+    cfg->zoom[11] = 8000;  /* rate_in */
+    cfg->zoom[12] = 16000; /* rate_out */
+    cfg->zoom[13] = 500;   /* zf_min */
+    cfg->zoom[14] = 4000;  /* zf_max */
+    cfg->zoom[15] = 400;   /* alpha */
     wa_finish(cfg);
 }
 
@@ -627,7 +643,7 @@ static void wa_line(char *line) {
     if (!strcmp(line, "PING")) {
         wa_puts("PONG\r\n");
     } else if (!strcmp(line, "INFO")) {
-        wa_puts("UFA-WINACCEL 21 1 2000000000\r\n");
+        wa_puts("UFA-WINACCEL 22 1 2000000000\r\n");
     } else if (!strcmp(line, "ZGET")) {
         struct wa_config cfg;
 
