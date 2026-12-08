@@ -20,7 +20,7 @@
  *
  * CDC protocol:
  *   PING
- *   INFO    -> UFA-WINACCEL 38 1 2000000000
+ *   INFO    -> UFA-WINACCEL 39 1 2000000000
  *   GET     -> CFG 27 <enabled> <cap> <x0> <y0> ... <x4> <y4>
  *   CONF <enabled> <cap> <x0> <y0> ... <x4> <y4>   -> OK / ERR range
  *   SAVE / RESET / BOOT / HELP
@@ -51,8 +51,8 @@
 #include <stdint.h>
 #include <string.h>
 
-#define WA_MAGIC 0x57414435u /* "WAD5" */
-#define WA_VERSION 38
+#define WA_MAGIC 0x57414436u /* "WAD6" */
+#define WA_VERSION 39
 #define WA_MAX_LINE 200
 #define WA_POINTS 5
 #define WA_MAX_VALUE 2000000000
@@ -169,8 +169,8 @@ static void wa_defaults(struct wa_config *cfg) {
     cfg->step_q16 = 0;
     cfg->xp_t1_q16 = 2 << 16;
     cfg->xp_t2_q16 = 6 << 16;
-    cfg->xp_accel_q16 = 2 << 16;
-    cfg->xp_speed_q16 = 1 << 16;
+    cfg->xp_accel_q16 = 2 << 16; /* multiplier at threshold 1 */
+    cfg->xp_speed_q16 = 6 << 16; /* multiplier at threshold 2 */
     cfg->x[0] = 0;
     cfg->y[0] = 1 << 16;
     cfg->x[1] = 6 << 16;
@@ -462,9 +462,9 @@ static int wa_handle(const struct device *dev, struct input_event *event, uint32
         if ((int32_t)v_q16 <= t1) {
             gain = 65536;
         } else if (t2 <= t1 || (int32_t)v_q16 >= t2) {
-            gain = (int32_t)(((int64_t)accel * speed) >> 16);
+            gain = speed;
         } else {
-            gain = 65536 + (int32_t)(((int64_t)(accel - 65536) *
+            gain = accel + (int32_t)(((int64_t)(speed - accel) *
                                       ((int32_t)v_q16 - t1)) / (t2 - t1));
         }
     } else if (!st->cfg.reverse) {
@@ -877,7 +877,7 @@ static void wa_line(char *line) {
     if (!strcmp(line, "PING")) {
         wa_puts("PONG\r\n");
     } else if (!strcmp(line, "INFO")) {
-        wa_puts("UFA-WINACCEL 38 1 2000000000\r\n");
+        wa_puts("UFA-WINACCEL 39 1 2000000000\r\n");
     } else if (!strcmp(line, "GET")) {
         wa_print_cfg();
     } else if (!strcmp(line, "SAVE")) {
@@ -937,7 +937,7 @@ static void wa_cmd_thread(void *a, void *b, void *c) {
     while (!device_is_ready(wa_uart)) {
         k_msleep(100);
     }
-    wa_puts("UFA-WINACCEL 38 ready\r\n");
+    wa_puts("UFA-WINACCEL 39 ready\r\n");
 
     while (1) {
         uint8_t ch;
