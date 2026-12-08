@@ -52,8 +52,7 @@ static struct zoom_ctx zoom_ctxs[CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE_MAX_LISTE
 static volatile int32_t zoom_published_q16 = ZOOM_UNIT;
 static volatile int32_t zoom_published_step;
 
-static int32_t lut_grow[ZOOM_LUT_N];
-static int32_t lut_shrink[ZOOM_LUT_N];
+static int32_t lut_gain[ZOOM_LUT_N];
 static uint32_t lut_xmax_q16 = 1 << 16;
 static uint32_t lut_signature;
 
@@ -62,10 +61,8 @@ int32_t zoom_state_step(void) { return zoom_published_step; }
 
 volatile struct ufa_zoom_params ufa_zoom_cfg = {
     .enabled = 1,
-    .grow_x = {0, 6 << 16, 10 << 16, 20 << 16, 40 << 16},
-    .grow_y = {1 << 16, 1 << 16, 2 << 16, 4 << 16, 6 << 16},
-    .shrink_x = {0, 6 << 16, 10 << 16, 20 << 16, 40 << 16},
-    .shrink_y = {1 << 16, 1 << 16, 3 << 15, 5 << 15, 4 << 16},
+    .x = {0, 6 << 16, 10 << 16, 20 << 16, 40 << 16},
+    .y = {1 << 16, 1 << 16, 2 << 16, 4 << 16, 6 << 16},
 };
 
 static uint32_t zoom_isqrt(uint64_t value) {
@@ -151,10 +148,8 @@ static uint32_t zoom_signature(const struct ufa_zoom_params *cfg) {
     uint32_t s = cfg->enabled;
 
     for (int i = 0; i < 5; i++) {
-        s = s * 31 + cfg->grow_x[i];
-        s = s * 31 + cfg->grow_y[i];
-        s = s * 31 + cfg->shrink_x[i];
-        s = s * 31 + cfg->shrink_y[i];
+        s = s * 31 + cfg->x[i];
+        s = s * 31 + cfg->y[i];
     }
     return s;
 }
@@ -163,11 +158,7 @@ static uint32_t zoom_signature(const struct ufa_zoom_params *cfg) {
 static void zoom_build_tables(void) {
     const struct ufa_zoom_params *cfg = (const struct ufa_zoom_params *)&ufa_zoom_cfg;
 
-    uint32_t xmax = cfg->grow_x[4];
-
-    if (cfg->shrink_x[4] > xmax) {
-        xmax = cfg->shrink_x[4];
-    }
+    uint32_t xmax = cfg->x[4];
     if (xmax < (1 << 16)) {
         xmax = 1 << 16;
     }
@@ -176,8 +167,7 @@ static void zoom_build_tables(void) {
     for (int i = 0; i < ZOOM_LUT_N; i++) {
         uint32_t v = (uint32_t)(((uint64_t)xmax * i) / (ZOOM_LUT_N - 1));
 
-        lut_grow[i] = zoom_curve(cfg->grow_x, cfg->grow_y, v);
-        lut_shrink[i] = zoom_curve(cfg->shrink_x, cfg->shrink_y, v);
+        lut_gain[i] = zoom_curve(cfg->x, cfg->y, v);
     }
     lut_signature = zoom_signature(cfg);
 }
@@ -205,7 +195,7 @@ int32_t zoom_state_map(uint32_t v_q16) {
     if (zoom_signature(cfg) != lut_signature) {
         zoom_build_tables();
     }
-    return zoom_lookup(lut_grow, v_q16);
+    return zoom_lookup(lut_gain, v_q16);
 }
 
 static int32_t zoom_apply(struct zoom_ctx *ctx, int32_t new_factor) {
@@ -278,9 +268,8 @@ static int zoom_handle(const struct device *dev, struct input_event *event, uint
     uint32_t mag = zoom_isqrt((int64_t)dx * dx + (int64_t)dy * dy);
     uint32_t v_q16 = (uint32_t)(((uint64_t)mag << 16) / dt_ms);
 
-    /* rising speed uses the grow table, falling speed uses the shrink table */
-    const int32_t *table = (v_q16 >= (uint32_t)ctx->v_prev_q16) ? lut_grow : lut_shrink;
-    int32_t new_factor = zoom_lookup(table, v_q16);
+    /* one pure acceleration curve, no direction-dependent table */
+    int32_t new_factor = zoom_lookup(lut_gain, v_q16);
 
     ctx->v_prev_q16 = (int32_t)v_q16;
     zoom_published_step = zoom_apply(ctx, new_factor);
