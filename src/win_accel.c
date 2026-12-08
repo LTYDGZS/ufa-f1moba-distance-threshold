@@ -125,7 +125,6 @@ static uint32_t wa_calc_crc(const struct wa_config *cfg) {
 static void wa_finish(struct wa_config *cfg) {
     cfg->magic = WA_MAGIC;
     cfg->version = WA_VERSION;
-    cfg->reserved = 0;
     cfg->crc = wa_calc_crc(cfg);
 }
 
