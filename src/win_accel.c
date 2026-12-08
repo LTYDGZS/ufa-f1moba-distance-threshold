@@ -77,7 +77,9 @@ struct wa_config {
     uint32_t m1_q16;
     uint32_t m2_q16;
     uint32_t accel_q16; /* mouseaccel ramp */
-    uint32_t zoom[16];  /* zoom_state runtime tunables */
+    uint32_t zoom_enabled;
+    uint32_t zoom_x[5];
+    uint32_t zoom_y[5];
     uint32_t crc;
 };
 
@@ -135,9 +137,7 @@ static bool wa_valid(const struct wa_config *cfg) {
     if (cfg->m1_q16 == 0 || cfg->m2_q16 == 0) {
         return false;
     }
-    if (cfg->zoom[0] > 1 || cfg->zoom[2] >= cfg->zoom[3] || cfg->zoom[7] > 1000 ||
-        cfg->zoom[8] > 1000 || cfg->zoom[9] > 5000 || cfg->zoom[13] >= cfg->zoom[14] ||
-        cfg->zoom[15] > 1000) {
+    if (cfg->zoom_enabled > 1) {
         return false;
     }
     return true;
@@ -151,42 +151,26 @@ static void wa_defaults(struct wa_config *cfg) {
     cfg->m1_q16 = 2 << 16;
     cfg->m2_q16 = 4 << 16;
     cfg->accel_q16 = 1 << 16; /* ramp factor 1.0 / ms */
-    cfg->zoom[0] = 1;      /* enabled */
-    cfg->zoom[1] = 2000;   /* zoom_gain */
-    cfg->zoom[2] = 3000;   /* v_low */
-    cfg->zoom[3] = 15000;  /* v_high */
-    cfg->zoom[4] = 500;    /* k_in */
-    cfg->zoom[5] = 2500;   /* k_out */
-    cfg->zoom[6] = 1000;   /* accum */
-    cfg->zoom[7] = 10;     /* t_in ms */
-    cfg->zoom[8] = 20;     /* t_out ms */
-    cfg->zoom[9] = 150;    /* t_cool ms */
-    cfg->zoom[10] = 500;   /* hysteresis */
-    cfg->zoom[11] = 8000;  /* rate_in */
-    cfg->zoom[12] = 16000; /* rate_out */
-    cfg->zoom[13] = 500;   /* zf_min */
-    cfg->zoom[14] = 4000;  /* zf_max */
-    cfg->zoom[15] = 400;   /* alpha */
+    cfg->zoom_enabled = 1;
+    cfg->zoom_x[0] = 0;
+    cfg->zoom_y[0] = 1 << 16;
+    cfg->zoom_x[1] = 6 << 16;
+    cfg->zoom_y[1] = 1 << 16;
+    cfg->zoom_x[2] = 10 << 16;
+    cfg->zoom_y[2] = 2 << 16;
+    cfg->zoom_x[3] = 20 << 16;
+    cfg->zoom_y[3] = 4 << 16;
+    cfg->zoom_x[4] = 40 << 16;
+    cfg->zoom_y[4] = 6 << 16;
     wa_finish(cfg);
 }
 
 static void wa_publish_zoom(const struct wa_config *cfg) {
-    ufa_zoom_cfg.enabled = cfg->zoom[0];
-    ufa_zoom_cfg.zoom_gain = cfg->zoom[1];
-    ufa_zoom_cfg.v_low = cfg->zoom[2];
-    ufa_zoom_cfg.v_high = cfg->zoom[3];
-    ufa_zoom_cfg.k_in = cfg->zoom[4];
-    ufa_zoom_cfg.k_out = cfg->zoom[5];
-    ufa_zoom_cfg.accum = cfg->zoom[6];
-    ufa_zoom_cfg.t_in = cfg->zoom[7];
-    ufa_zoom_cfg.t_out = cfg->zoom[8];
-    ufa_zoom_cfg.t_cool = cfg->zoom[9];
-    ufa_zoom_cfg.hyst = cfg->zoom[10];
-    ufa_zoom_cfg.rate_in = cfg->zoom[11];
-    ufa_zoom_cfg.rate_out = cfg->zoom[12];
-    ufa_zoom_cfg.zf_min = cfg->zoom[13];
-    ufa_zoom_cfg.zf_max = cfg->zoom[14];
-    ufa_zoom_cfg.alpha = cfg->zoom[15];
+    ufa_zoom_cfg.enabled = cfg->zoom_enabled;
+    for (int i = 0; i < 5; i++) {
+        ufa_zoom_cfg.x[i] = cfg->zoom_x[i];
+        ufa_zoom_cfg.y[i] = cfg->zoom_y[i];
+    }
 }
 
 static void wa_publish(const struct wa_config *cfg) {
@@ -650,37 +634,39 @@ static void wa_line(char *line) {
         if (!wa_snapshot(&cfg)) {
             wa_puts("ERR busy\r\n");
         } else {
-            wa_puts("ZCFG");
-            for (int i = 0; i < 16; i++) {
+            wa_puts("ZC ");
+            wa_put_int(cfg.zoom_enabled);
+            for (int i = 0; i < 5; i++) {
                 wa_puts(" ");
-                wa_put_int(cfg.zoom[i]);
+                wa_put_q16(cfg.zoom_x[i]);
+                wa_puts(" ");
+                wa_put_q16(cfg.zoom_y[i]);
             }
             wa_puts("\r\n");
         }
-    } else if (!strncmp(line, "ZCFG ", 5)) {
+    } else if (!strncmp(line, "ZC ", 3)) {
         struct wa_config cfg;
-        const char *p = line + 4;
-        int64_t v[16];
+        const char *p = line + 2;
+        uint32_t vals[11];
         bool ok = true;
 
         if (!wa_snapshot(&cfg)) {
             wa_puts("ERR busy\r\n");
             return;
         }
-        for (int i = 0; i < 16; i++) {
-            uint32_t raw;
-
-            if (!wa_parse_num(&p, &raw)) {
+        for (int i = 0; i < 11; i++) {
+            if (!wa_parse_num(&p, &vals[i])) {
                 ok = false;
                 break;
             }
-            v[i] = raw >> 16;
         }
-        if (!ok || v[0] > 1) {
+        if (!ok || (vals[0] & 0xFFFF) != 0 || (vals[0] >> 16) > 1) {
             wa_puts("ERR range\r\n");
         } else {
-            for (int i = 0; i < 16; i++) {
-                cfg.zoom[i] = (uint32_t)v[i];
+            cfg.zoom_enabled = vals[0] >> 16;
+            for (int i = 0; i < 5; i++) {
+                cfg.zoom_x[i] = vals[1 + 2 * i];
+                cfg.zoom_y[i] = vals[2 + 2 * i];
             }
             wa_commit(&cfg);
         }

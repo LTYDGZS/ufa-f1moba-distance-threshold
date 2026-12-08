@@ -1,34 +1,24 @@
 /*
- * Speed driven asymmetric zoom factor state machine
+ * Curve driven zoom factor state machine
  *
  * SPDX-License-Identifier: MIT
  *
- * Sits right after the PAW3395 driver.  It NEVER touches INPUT_REL_X/Y: those
- * events pass through untouched.  It only maintains a global scalar
+ * One input processor after the PAW3395 driver.  It never touches
+ * INPUT_REL_X/Y; it only keeps a global "screen zoom" scalar:
  *
- *     int32_t zoom_factor_q16     // "screen zoom", Q16, 1.0 = 65536
+ *   int32_t zoom_factor_q16     1.0 = 65536
  *
- * from the physical speed of each report and turns its change into an integer
- * step on a separate channel (the CDC telemetry line "ZSTEP"), with remainder
- * accumulation so sub-unit changes are never lost.
+ * The target zoom is a five point curve of physical speed:
  *
- *     v_raw = sqrt(dx^2 + dy^2) / dt_ms        dt_ms clamped to >= 1
- *     v     = ALPHA * v_raw + (1 - ALPHA) * v_prev
+ *   target = curve(v)            v = sqrt(dx^2+dy^2)/dt_ms
  *
- * Explicit state machine (enum + switch):
+ * The curve replaces all the old threshold/rate coefficients: one draggable
+ * shape defines when zoom grows and how fast it settles.  A single built-in
+ * smoothing time constant (30 ms) keeps the change continuous; the integer
+ * part of dZ is emitted as a step with remainder accumulation, so sub-unit
+ * changes are never lost.
  *
- *   ZOOM_IDLE     v inside [V_LOW, V_HIGH]: factor frozen
- *   ZOOM_IN       v > V_HIGH held T_ENTER_IN ms (or one frame > 2*V_HIGH)
- *                 dZ = +K_IN * (v - V_HIGH) * dt, capped by MAX_RATE_IN
- *   ZOOM_OUT      v < V_LOW and moving held T_ENTER_OUT ms
- *                 dZ = -K_OUT * (V_LOW - v) * dt * (1 + ACCUM_FACTOR * t)
- *   ZOOM_LOCKOUT  after leaving either zoom state, frozen for T_COOL ms
- *
- * Transitions use HYSTERESIS (> 0) and a cooldown so a speed hovering around a
- * threshold cannot flap the state machine.
- *
- * All thresholds/coefficients are Kconfig values in "milli" units so decimals
- * survive; defaults are documented next to each option in the module Kconfig.
+ *   x/y points come from the config tool (ZGET / ZC), no Kconfig knobs.
  */
 
 #define DT_DRV_COMPAT zmk_input_processor_zoom_state
@@ -40,37 +30,19 @@
 
 #include <drivers/input_processor.h>
 
-#include "ufa_zoom.h"
-
 #include <stdbool.h>
 #include <stdint.h>
 
-#define ZOOM_UNIT_Q16 (1 << 16)
-#define ZOOM_MILLI_TO_Q16(v) ((int32_t)(((int64_t)(v) * 65536) / 1000))
+#include "ufa_zoom.h"
 
-volatile struct ufa_zoom_params ufa_zoom_cfg = {
-    .enabled = 1, .zoom_gain = 2000, .v_low = 3000, .v_high = 15000,
-    .k_in = 500, .k_out = 2500, .accum = 1000, .t_in = 10, .t_out = 20,
-    .t_cool = 150, .hyst = 500, .rate_in = 8000, .rate_out = 16000,
-    .zf_min = 500, .zf_max = 4000, .alpha = 400,
-};
-
-enum zoom_state {
-    ZOOM_IDLE = 0,
-    ZOOM_IN,
-    ZOOM_OUT,
-    ZOOM_LOCKOUT,
-};
+#define ZOOM_UNIT (1 << 16)
+#define ZOOM_POINTS 5
+#define ZOOM_TAU_MS 30
 
 struct zoom_ctx {
-    enum zoom_state state;
     int32_t zoom_factor_q16;
-    int32_t zoom_accum_q16; /* remainder accumulator, low 16 bits are the fraction */
-    int32_t v_prev_q16;
-    int64_t last_us;
-    uint32_t enter_ms;   /* time spent satisfying an entry condition */
-    uint32_t out_ms;     /* time spent inside ZOOM_OUT */
-    uint32_t lockout_ms; /* time spent in ZOOM_LOCKOUT */
+    int32_t zoom_accum_q16;
+    uint64_t last_us;
     bool have_x;
     bool have_y;
     int32_t dx;
@@ -78,11 +50,17 @@ struct zoom_ctx {
 };
 
 static struct zoom_ctx zoom_ctxs[CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE_MAX_LISTENERS];
-static volatile int32_t zoom_published_q16 = ZOOM_UNIT_Q16;
+static volatile int32_t zoom_published_q16 = ZOOM_UNIT;
 static volatile int32_t zoom_published_step;
 
 int32_t zoom_state_factor(void) { return zoom_published_q16; }
 int32_t zoom_state_step(void) { return zoom_published_step; }
+
+volatile struct ufa_zoom_params ufa_zoom_cfg = {
+    .enabled = 1,
+    .x = {0, 6 << 16, 10 << 16, 20 << 16, 40 << 16},
+    .y = {1 << 16, 1 << 16, 2 << 16, 4 << 16, 6 << 16},
+};
 
 static uint32_t zoom_isqrt(uint64_t value) {
     uint64_t root = 0;
@@ -103,147 +81,102 @@ static uint32_t zoom_isqrt(uint64_t value) {
     return (uint32_t)root;
 }
 
-static void zoom_set_factor(struct zoom_ctx *ctx, int32_t value) {
-    int32_t lo = ZOOM_MILLI_TO_Q16(ufa_zoom_cfg.zf_min);
-    int32_t hi = ZOOM_MILLI_TO_Q16(ufa_zoom_cfg.zf_max);
+static int64_t zoom_tangent(const struct ufa_zoom_params *cfg, int i) {
+    int64_t dy;
+    int64_t dx;
 
-    if (value < lo) {
-        value = lo;
+    if (i <= 0) {
+        dy = (int64_t)cfg->y[1] - (int64_t)cfg->y[0];
+        dx = (int64_t)cfg->x[1] - (int64_t)cfg->x[0];
+    } else if (i >= ZOOM_POINTS - 1) {
+        dy = (int64_t)cfg->y[ZOOM_POINTS - 1] - (int64_t)cfg->y[ZOOM_POINTS - 2];
+        dx = (int64_t)cfg->x[ZOOM_POINTS - 1] - (int64_t)cfg->x[ZOOM_POINTS - 2];
+    } else {
+        dy = (int64_t)cfg->y[i + 1] - (int64_t)cfg->y[i - 1];
+        dx = (int64_t)cfg->x[i + 1] - (int64_t)cfg->x[i - 1];
     }
-    if (value > hi) {
-        value = hi;
-    }
-    ctx->zoom_factor_q16 = value;
+    return dx > 0 ? (dy << 16) / dx : 0;
 }
 
-/* Add dZ (Q16) to the factor, return the integer step produced for output. */
-static int32_t zoom_apply_delta(struct zoom_ctx *ctx, int32_t dz_q16) {
+/* Cubic Hermite through the five points, clamped inside each segment. */
+static int32_t zoom_curve(const struct ufa_zoom_params *cfg, uint32_t v_q16) {
+    if (v_q16 <= cfg->x[0]) {
+        return (int32_t)cfg->y[0];
+    }
+    if (v_q16 >= cfg->x[ZOOM_POINTS - 1]) {
+        return (int32_t)cfg->y[ZOOM_POINTS - 1];
+    }
+
+    int i = 0;
+
+    while (i < ZOOM_POINTS - 2 && v_q16 >= cfg->x[i + 1]) {
+        i++;
+    }
+
+    int64_t x0 = cfg->x[i];
+    int64_t x1 = cfg->x[i + 1];
+    int64_t y0 = cfg->y[i];
+    int64_t y1 = cfg->y[i + 1];
+    int64_t span = x1 - x0;
+    int64_t t = ((int64_t)(v_q16 - x0) << 16) / span;
+    int64_t t2 = (t * t) >> 16;
+    int64_t t3 = (t2 * t) >> 16;
+    int64_t h00 = (2 * t3) - (3 * t2) + 65536;
+    int64_t h10 = t3 - (2 * t2) + t;
+    int64_t h01 = (-2 * t3) + (3 * t2);
+    int64_t h11 = t3 - t2;
+    int64_t m0 = zoom_tangent(cfg, i);
+    int64_t m1 = zoom_tangent(cfg, i + 1);
+    int64_t out = (y0 * h00) >> 16;
+
+    out += (y1 * h01) >> 16;
+    out += (((span * m0) >> 16) * h10) >> 16;
+    out += (((span * m1) >> 16) * h11) >> 16;
+
+    if (out < MIN(y0, y1)) {
+        out = MIN(y0, y1);
+    }
+    if (out > MAX(y0, y1)) {
+        out = MAX(y0, y1);
+    }
+    return (int32_t)MAX(out, 1);
+}
+
+static int32_t zoom_apply(struct zoom_ctx *ctx, int32_t dz_q16) {
     ctx->zoom_accum_q16 += dz_q16;
 
     int32_t step = ctx->zoom_accum_q16 >> 16;
 
     ctx->zoom_accum_q16 -= step << 16;
     if (step != 0) {
-        zoom_set_factor(ctx, ctx->zoom_factor_q16 + step);
+        ctx->zoom_factor_q16 = MAX(1, ctx->zoom_factor_q16 + step);
     }
     return step;
 }
 
-static void zoom_reset_ctx(struct zoom_ctx *ctx) {
-    ctx->state = ZOOM_IDLE;
-    ctx->zoom_factor_q16 = ZOOM_UNIT_Q16;
-    ctx->zoom_accum_q16 = 0;
-    ctx->v_prev_q16 = 0;
-    ctx->enter_ms = 0;
-    ctx->out_ms = 0;
-    ctx->lockout_ms = 0;
-}
-
-static void zoom_step(struct zoom_ctx *ctx, uint32_t v_raw_q16, bool moving, uint32_t dt_ms) {
+static void zoom_track(struct zoom_ctx *ctx, uint32_t v_q16, uint32_t dt_ms) {
     const struct ufa_zoom_params *cfg = (const struct ufa_zoom_params *)&ufa_zoom_cfg;
-    int32_t dz = 0;
 
     if (!cfg->enabled) {
-        ctx->state = ZOOM_IDLE;
-        ctx->enter_ms = 0;
-        ctx->out_ms = 0;
         return;
     }
 
-    const int32_t v_low = ZOOM_MILLI_TO_Q16(cfg->v_low);
-    const int32_t v_high = ZOOM_MILLI_TO_Q16(cfg->v_high);
-    const int32_t hyst = ZOOM_MILLI_TO_Q16(cfg->hyst);
-    const uint32_t alpha = cfg->alpha;
+    int32_t target = zoom_curve(cfg, v_q16);
+    int32_t diff = target - ctx->zoom_factor_q16;
 
-    /* low pass */
-    int32_t v = ((int64_t)alpha * v_raw_q16 + (int64_t)(1000 - alpha) * ctx->v_prev_q16) / 1000;
-
-    ctx->v_prev_q16 = v;
-
-    /* transitions only; the rate is computed after them so the entering frame
-     * already produces dZ proportional to v */
-    switch (ctx->state) {
-    case ZOOM_IDLE:
-        if (v > v_high) {
-            ctx->enter_ms += dt_ms;
-            ctx->out_ms = 0;
-            if (v > (v_high * 3) / 2 || ctx->enter_ms >= cfg->t_in) {
-                ctx->state = ZOOM_IN;
-                ctx->enter_ms = 0;
-            }
-        } else if (v < v_low && moving) {
-            ctx->out_ms += dt_ms;
-            ctx->enter_ms = 0;
-            if (ctx->out_ms >= cfg->t_out) {
-                ctx->state = ZOOM_OUT;
-                ctx->out_ms = 0;
-            }
-        } else {
-            ctx->enter_ms = 0;
-            ctx->out_ms = 0;
-        }
-        break;
-
-    case ZOOM_IN:
-        if (v < v_high - hyst) {
-            ctx->state = ZOOM_LOCKOUT;
-            ctx->lockout_ms = 0;
-        }
-        break;
-
-    case ZOOM_OUT:
-        if (v > v_low + hyst || !moving) {
-            ctx->state = ZOOM_LOCKOUT;
-            ctx->lockout_ms = 0;
-        }
-        break;
-
-    case ZOOM_LOCKOUT:
-        ctx->lockout_ms += dt_ms;
-        if (ctx->lockout_ms >= cfg->t_cool) {
-            ctx->state = ZOOM_IDLE;
-            ctx->lockout_ms = 0;
-            ctx->enter_ms = 0;
-            ctx->out_ms = 0;
-        }
-        break;
-    }
-
-    const int64_t zoom_gain = cfg->zoom_gain;
-
-    if (ctx->state == ZOOM_IN) {
-        int64_t d = ((int64_t)cfg->k_in * zoom_gain * (v - v_high) * dt_ms) /
-                    (1000LL * 1000000LL);
-        int64_t cap = ((int64_t)cfg->rate_in * 65536 * dt_ms) / (1000LL * 1000LL);
-
-        if (d > cap) {
-            d = cap;
-        }
-        if (d <= 0) {
-            d = 1;
-        }
-        dz = (int32_t)d;
-    } else if (ctx->state == ZOOM_OUT) {
-        uint64_t accel = 1000 + (uint64_t)cfg->accum * ctx->out_ms / 1000;
-        int64_t d = ((int64_t)cfg->k_out * zoom_gain * (v_low - v) * dt_ms * (int64_t)accel) /
-                    (1000LL * 1000LL * 1000000LL);
-        int64_t cap = ((int64_t)cfg->rate_out * 65536 * dt_ms) / (1000LL * 1000LL);
-
-        if (d > cap) {
-            d = cap;
-        }
-        if (d <= 0) {
-            d = 1;
-        }
-        dz = (int32_t)-d;
-        ctx->out_ms += dt_ms;
-    }
-
-    if (dz != 0) {
-        zoom_published_step = zoom_apply_delta(ctx, dz);
-    } else {
+    if (diff == 0) {
         zoom_published_step = 0;
+        zoom_published_q16 = ctx->zoom_factor_q16;
+        return;
     }
+
+    /* one built-in time constant, no user knobs */
+    int64_t dz = ((int64_t)diff * dt_ms) / ZOOM_TAU_MS;
+
+    if (dz == 0) {
+        dz = diff > 0 ? 1 : -1;
+    }
+    zoom_published_step = zoom_apply(ctx, (int32_t)dz);
     zoom_published_q16 = ctx->zoom_factor_q16;
 }
 
@@ -287,16 +220,14 @@ static int zoom_handle(const struct device *dev, struct input_event *event, uint
 
     uint32_t dt_ms = (uint32_t)MAX(1ULL, dt_us / 1000);
 
-    /* long gaps must not produce a single huge dZ */
     if (dt_ms > 10) {
         dt_ms = 10;
     }
-    uint32_t mag = zoom_isqrt((int64_t)dx * dx + (int64_t)dy * dy);
 
-    /* v in Q16 counts/ms */
+    uint32_t mag = zoom_isqrt((int64_t)dx * dx + (int64_t)dy * dy);
     uint32_t v_q16 = (uint32_t)(((uint64_t)mag << 16) / dt_ms);
 
-    zoom_step(ctx, v_q16, (dx != 0 || dy != 0), dt_ms);
+    zoom_track(ctx, v_q16, dt_ms);
     return ZMK_INPUT_PROC_CONTINUE;
 }
 
@@ -304,7 +235,7 @@ static int zoom_init(const struct device *dev) {
     ARG_UNUSED(dev);
 
     for (size_t i = 0; i < ARRAY_SIZE(zoom_ctxs); i++) {
-        zoom_reset_ctx(&zoom_ctxs[i]);
+        zoom_ctxs[i].zoom_factor_q16 = ZOOM_UNIT;
     }
     return 0;
 }
