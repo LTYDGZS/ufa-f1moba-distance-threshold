@@ -24,7 +24,7 @@
  *   PING
  *   INFO
  *   GET
- *   CONF <mousespeed> <t1> <t2> <m1> <m2> <min_move>
+ *   CONF <mousespeed> <t1> <t2> <m1> <m2> <idle_ms> <min_move>
  *   SAVE
  *   RESET
  *   BOOT
@@ -53,8 +53,8 @@
 #include <stdint.h>
 #include <string.h>
 
-#define WA_MAGIC 0x57414342u /* "WACB" */
-#define WA_VERSION 11
+#define WA_MAGIC 0x57414343u /* "WACC" */
+#define WA_VERSION 12
 #define WA_MAX_LINE 128
 #define WA_MAX_THRESHOLD 2000000000u
 
@@ -72,6 +72,7 @@ struct wa_config {
     uint32_t threshold2;
     uint32_t mult1_q16;
     uint32_t mult2_q16;
+    uint16_t idle_ms;
     uint16_t min_move;
     uint16_t reserved2;
     uint32_t crc;
@@ -81,6 +82,10 @@ struct wa_state {
     uint32_t cfg_gen;
     int32_t rem_x;
     int32_t rem_y;
+    int64_t stroke_x_q16;
+    int64_t stroke_y_q16;
+    uint64_t last_x_us;
+    uint64_t last_y_us;
     struct wa_config cfg;
 };
 
@@ -138,6 +143,7 @@ static void wa_defaults(struct wa_config *cfg) {
     cfg->threshold2 = 10;
     cfg->mult1_q16 = 2 << 16;
     cfg->mult2_q16 = 4 << 16;
+    cfg->idle_ms = 80;
     cfg->min_move = 1;
     wa_finish_config(cfg);
 }
@@ -208,6 +214,8 @@ SETTINGS_STATIC_HANDLER_DEFINE(wa_cfg, "wa", NULL, wa_settings_load_cb, NULL, NU
  *    dropping up to one count per reversal.
  *  - The carry is bounded to +/-0.5 count; it cannot wind up into a jump.
  */
+static uint64_t wa_now_us(void) { return k_ticks_to_us_floor64(k_uptime_ticks()); }
+
 static int32_t wa_scale_value(int32_t value, int64_t gain_q16, int32_t *carry) {
     int64_t scaled = (int64_t)value * gain_q16 + *carry;
     int64_t out;
@@ -240,18 +248,43 @@ static int32_t wa_scale_value(int32_t value, int64_t gain_q16, int32_t *carry) {
 /* Acceleration core                                                         */
 /* ------------------------------------------------------------------------- */
 
-static int32_t wa_apply_axis(struct wa_state *st, int32_t delta, int32_t *remainder, bool is_x) {
+static int32_t wa_apply_axis(struct wa_state *st, int32_t delta, int32_t *remainder, bool is_x,
+                             uint64_t now_us) {
     const struct wa_config *cfg = &st->cfg;
     int32_t magnitude = delta < 0 ? -delta : delta;
-    int64_t gain_q16 = 65536;
+    int64_t gain_q16;
+    int64_t *stroke_gain = is_x ? &st->stroke_x_q16 : &st->stroke_y_q16;
+    uint64_t *last_move = is_x ? &st->last_x_us : &st->last_y_us;
 
-    if (magnitude >= cfg->min_move && cfg->threshold1 > 0 &&
-        (uint32_t)magnitude > cfg->threshold1) {
+    if (magnitude < cfg->min_move) {
+        return delta;
+    }
+
+    /* A pause ends the stroke: the next movement starts again at 1:1. */
+    if (now_us - *last_move > (uint64_t)cfg->idle_ms * 1000ULL) {
+        *stroke_gain = 65536;
+    }
+    *last_move = now_us;
+
+    /* Candidate gain from this report's |delta| (the threshold rule itself). */
+    gain_q16 = 65536;
+    if (cfg->threshold1 > 0 && (uint32_t)magnitude > cfg->threshold1) {
         gain_q16 = (cfg->mousespeed == 2 && cfg->threshold2 > 0 &&
                     (uint32_t)magnitude > cfg->threshold2)
                        ? (int64_t)cfg->mult2_q16
                        : (int64_t)cfg->mult1_q16;
     }
+
+    /*
+     * Stroke-level multiplier: within one continuous movement (direction
+     * reversals included) the gain may only ratchet up, so a jiggle forward
+     * and back is multiplied by the same value and cancels out instead of
+     * drifting.  It is reset to 1:1 only when the axis pauses for idle_ms.
+     */
+    if (gain_q16 > *stroke_gain) {
+        *stroke_gain = gain_q16;
+    }
+    gain_q16 = *stroke_gain;
 
     if (gain_q16 > WA_MAX_MULT_Q16) {
         gain_q16 = WA_MAX_MULT_Q16;
@@ -260,13 +293,8 @@ static int32_t wa_apply_axis(struct wa_state *st, int32_t delta, int32_t *remain
         gain_q16 = 1;
     }
 
-    /*
-     * Saturation compensation: never let |delta * gain| exceed the HID int16
-     * range.  Clamping after the multiply would silently drop the excess, so a
-     * fast stroke would travel less than asked while the return stroke is
-     * exact - that is the asymmetry that shows up as drift when jiggling.
-     * Capping the gain keeps the stroke proportional instead.
-     */
+    /* Saturation compensation: keep |delta * gain| inside the HID int16 range
+     * by capping the gain instead of clamping the output. */
     if (magnitude > 0) {
         int64_t limit_q16 = ((int64_t)32767 << 16) / magnitude;
 
@@ -305,6 +333,10 @@ static void wa_refresh_config(struct wa_state *st) {
     st->cfg_gen = seq;
     st->rem_x = 0;
     st->rem_y = 0;
+    st->stroke_x_q16 = 65536;
+    st->stroke_y_q16 = 65536;
+    st->last_x_us = 0;
+    st->last_y_us = 0;
 }
 
 static int wa_handle_event(const struct device *dev, struct input_event *event, uint32_t param1,
@@ -328,10 +360,14 @@ static int wa_handle_event(const struct device *dev, struct input_event *event, 
         return ZMK_INPUT_PROC_CONTINUE;
     }
 
+    uint64_t now_us = wa_now_us();
+
     if (event->code == INPUT_REL_X) {
-        event->value = wa_apply_axis(st, CLAMP(event->value, -32767, 32767), &st->rem_x, true);
+        event->value = wa_apply_axis(st, CLAMP(event->value, -32767, 32767), &st->rem_x, true,
+                                     now_us);
     } else {
-        event->value = wa_apply_axis(st, CLAMP(event->value, -32767, 32767), &st->rem_y, false);
+        event->value = wa_apply_axis(st, CLAMP(event->value, -32767, 32767), &st->rem_y, false,
+                                     now_us);
     }
 
     return ZMK_INPUT_PROC_CONTINUE;
@@ -427,6 +463,8 @@ static void wa_print_config(void) {
     wa_puts(" ");
     wa_put_gain(cfg.mult2_q16);
     wa_puts(" ");
+    wa_put_int(cfg.idle_ms);
+    wa_puts(" ");
     wa_put_int(cfg.min_move);
     wa_puts("\r\n");
 }
@@ -510,11 +548,13 @@ static int wa_parse_conf(const char *line, struct wa_config *cfg) {
     int64_t threshold2;
     uint32_t mult1;
     uint32_t mult2;
+    int64_t idle_ms;
     int64_t min_move;
 
     if (!wa_parse_int(&p, &mousespeed) || !wa_parse_int(&p, &threshold1) ||
         !wa_parse_int(&p, &threshold2) || !wa_parse_gain(&p, &mult1) ||
-        !wa_parse_gain(&p, &mult2) || !wa_parse_int(&p, &min_move)) {
+        !wa_parse_gain(&p, &mult2) || !wa_parse_int(&p, &idle_ms) ||
+        !wa_parse_int(&p, &min_move)) {
         return -EINVAL;
     }
 
@@ -536,6 +576,7 @@ static int wa_parse_conf(const char *line, struct wa_config *cfg) {
     cfg->threshold2 = (uint32_t)threshold2;
     cfg->mult1_q16 = mult1;
     cfg->mult2_q16 = mult2;
+    cfg->idle_ms = (uint16_t)MIN(idle_ms, (int64_t)65535);
     cfg->min_move = (uint16_t)MIN(min_move, (int64_t)65535);
     wa_finish_config(cfg);
     return wa_validate_fields(cfg) ? 0 : -EINVAL;
@@ -563,7 +604,7 @@ static void wa_process_line(char *line) {
     if (!strcmp(line, "PING")) {
         wa_puts("PONG\r\n");
     } else if (!strcmp(line, "INFO")) {
-        wa_puts("UFA-WINACCEL 11 1 2000000000\r\n");
+        wa_puts("UFA-WINACCEL 12 1 2000000000\r\n");
     } else if (!strcmp(line, "GET")) {
         wa_print_config();
     } else if (!strcmp(line, "SAVE")) {
@@ -628,7 +669,7 @@ static void wa_cmd_thread(void *unused1, void *unused2, void *unused3) {
     while (!device_is_ready(wa_uart)) {
         k_msleep(100);
     }
-    wa_puts("UFA-WINACCEL 11 ready\r\n");
+    wa_puts("UFA-WINACCEL 12 ready\r\n");
 
     while (1) {
         uint8_t ch;
