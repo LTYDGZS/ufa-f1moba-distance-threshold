@@ -76,7 +76,9 @@ struct wa_config {
     uint32_t t2_q16;
     uint32_t m1_q16;
     uint32_t m2_q16;
-    uint32_t accel_q16; /* mouseaccel ramp */
+    uint32_t accel_q16; /* mouseaccel ramp / curve gain */
+    uint32_t db_q16;    /* dead band around T1/T2 */
+    uint32_t cap_q16;   /* per-report output cap in counts, 0 = off */
     uint32_t zoom_enabled;
     uint32_t zoom_grow_x[5];
     uint32_t zoom_grow_y[5];
@@ -164,6 +166,8 @@ static void wa_defaults(struct wa_config *cfg) {
     cfg->m1_q16 = 2 << 16;
     cfg->m2_q16 = 4 << 16;
     cfg->accel_q16 = 1 << 16; /* ramp factor 1.0 / ms */
+    cfg->db_q16 = 1 << 16;    /* 1.0 counts/ms dead band */
+    cfg->cap_q16 = 0;         /* no per-report cap by default */
     cfg->zoom_enabled = 1;
     cfg->zoom_grow_x[0] = 0;
     cfg->zoom_grow_y[0] = 1 << 16;
@@ -349,25 +353,43 @@ static int32_t zoom_update(struct wa_state *st, const struct wa_config *cfg, uin
                            uint32_t dt_ms) {
     ARG_UNUSED(dt_ms);
 
+    const int32_t t1 = (int32_t)cfg->t1_q16;
+    const int32_t db = (int32_t)cfg->db_q16;
     int32_t zf;
 
-    if (v_q16 < cfg->t1_q16) {
-        /*
-         * Non-linear region: pure curve, capped by its own top point, and
-         * applied instantly - no smoothing, no ramp.  mouseaccel scales the
-         * curve value itself.
-         */
+    /* dead band around T1 so the two regions cannot chatter */
+    if (!st->in_thr) {
+        if (v_q16 > t1 + db) {
+            st->in_thr = true;
+        }
+    } else if (v_q16 < t1 - db) {
+        st->in_thr = false;
+        st->in_t2 = false;
+    }
+
+    if (!st->in_thr) {
+        /* non-linear region: pure curve, instant, capped by the curve itself */
 #if IS_ENABLED(CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE)
         zf = (int32_t)(((int64_t)zoom_state_map(v_q16) * cfg->accel_q16) >> 16);
 #else
         zf = 65536;
 #endif
     } else {
-        /*
-         * Linear region: pure threshold algorithm.  Threshold ignores the
-         * curve entirely and takes effect on the very frame it is crossed.
-         */
-        zf = zoom_target(cfg, v_q16);
+        /* linear region: pure threshold, with a dead band around T2 too */
+        if (cfg->mode == 2) {
+            const int32_t t2 = (int32_t)cfg->t2_q16;
+
+            if (!st->in_t2) {
+                if (v_q16 > t2 + db) {
+                    st->in_t2 = true;
+                }
+            } else if (v_q16 < t2 - db) {
+                st->in_t2 = false;
+            }
+            zf = st->in_t2 ? (int32_t)cfg->m2_q16 : (int32_t)cfg->m1_q16;
+        } else {
+            zf = (int32_t)cfg->m1_q16;
+        }
     }
 
     if (zf < 65536) {
@@ -448,6 +470,16 @@ static int wa_handle(const struct device *dev, struct input_event *event, uint32
 
     int32_t out_x = wa_scale(dx, zoom_factor, &st->rem_x);
     int32_t out_y = wa_scale(dy, zoom_factor, &st->rem_y);
+
+    if (st->cfg.cap_q16 > 0) {
+        int32_t cap = (int32_t)(st->cfg.cap_q16 >> 16);
+
+        if (cap < 1) {
+            cap = 1;
+        }
+        out_x = CLAMP(out_x, -cap, cap);
+        out_y = CLAMP(out_y, -cap, cap);
+    }
 
     if (out_x != 0 || out_y != 0) {
         zmk_hid_mouse_movement_set((int16_t)out_x, (int16_t)out_y);
@@ -558,6 +590,10 @@ static void wa_print_cfg(void) {
     wa_put_q16(cfg.m2_q16);
     wa_puts(" ");
     wa_put_q16(cfg.accel_q16);
+    wa_puts(" ");
+    wa_put_q16(cfg.db_q16);
+    wa_puts(" ");
+    wa_put_q16(cfg.cap_q16);
     wa_puts("\r\n");
 }
 
@@ -612,10 +648,11 @@ static bool wa_parse_num(const char **p, uint32_t *out) {
 static bool wa_parse_conf(const char *line, struct wa_config *cfg) {
     const char *p = line + 4;
     uint32_t mode;
-    uint32_t t1, t2, m1, m2, accel;
+    uint32_t t1, t2, m1, m2, accel, db, cap;
 
     if (!wa_parse_num(&p, &mode) || !wa_parse_num(&p, &t1) || !wa_parse_num(&p, &t2) ||
-        !wa_parse_num(&p, &m1) || !wa_parse_num(&p, &m2) || !wa_parse_num(&p, &accel)) {
+        !wa_parse_num(&p, &m1) || !wa_parse_num(&p, &m2) || !wa_parse_num(&p, &accel) ||
+        !wa_parse_num(&p, &db) || !wa_parse_num(&p, &cap)) {
         return false;
     }
     wa_skip(&p);
@@ -632,6 +669,8 @@ static bool wa_parse_conf(const char *line, struct wa_config *cfg) {
     cfg->m1_q16 = m1;
     cfg->m2_q16 = m2;
     cfg->accel_q16 = accel;
+    cfg->db_q16 = db;
+    cfg->cap_q16 = cap;
     wa_finish(cfg);
     return wa_valid(cfg);
 }
