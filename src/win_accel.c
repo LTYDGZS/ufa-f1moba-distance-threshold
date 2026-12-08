@@ -100,6 +100,9 @@ struct wa_state {
     uint64_t distance;
     int32_t last_dx;
     int32_t last_dy;
+    uint64_t last_us;
+    int64_t scale_q16;
+    uint32_t slow_ms;
     bool have_x;
     bool have_y;
     int32_t pending_dx;
@@ -113,6 +116,7 @@ static struct wa_state wa_states[CONFIG_ZMK_INPUT_PROCESSOR_WIN_ACCEL_MAX_LISTEN
 
 static volatile uint32_t g_tel_speed;
 static volatile uint32_t g_tel_gain_q16;
+static volatile uint32_t g_tel_scale_q16;
 
 #if IS_ENABLED(CONFIG_ZMK_INPUT_PROCESSOR_BALLISTIC_Z)
 extern uint32_t ballistic_z_value(void);
@@ -513,6 +517,9 @@ static void wa_refresh_config(struct wa_state *st) {
     st->distance = 0;
     st->last_dx = 0;
     st->last_dy = 0;
+    st->last_us = 0;
+    st->scale_q16 = 65536;
+    st->slow_ms = 0;
 }
 
 static int wa_handle_event(const struct device *dev, struct input_event *event, uint32_t param1,
@@ -588,10 +595,76 @@ static int wa_handle_event(const struct device *dev, struct input_event *event, 
 
     gain_q16 = (gain_q16 * xp_q16) >> 16;
 
-#if IS_ENABLED(CONFIG_ZMK_INPUT_PROCESSOR_BALLISTIC_Z)
-    /* The ballistic scale is global: both axes use the same Z. */
-    gain_q16 = (gain_q16 * (int64_t)ballistic_z_value()) / 1000;
-#endif
+    /*
+     * Scale state machine.
+     *
+     * The curve / acceleration / XP thresholds only produce a TARGET scale.
+     * The applied scale S is a state that walks toward that target with
+     * asymmetric rates: it climbs at up_rate (boosted by speed) and only
+     * releases after the pointer has been slow for t_hold, with K_DOWN growing
+     * the longer the slow motion lasts.  S is what scales both axes, so any
+     * direction shares the same multiplier.
+     */
+    uint64_t now_us = k_ticks_to_us_floor64(k_uptime_ticks());
+    uint32_t dt_ms = 1;
+
+    if (st->last_us != 0 && now_us > st->last_us) {
+        dt_ms = (uint32_t)MAX(1ULL, (now_us - st->last_us) / 1000ULL);
+    }
+    st->last_us = now_us;
+
+    if (!ufa_bz_cfg.enabled) {
+        st->scale_q16 = gain_q16;
+    } else {
+        int64_t target = gain_q16;
+        int64_t s = st->scale_q16 != 0 ? st->scale_q16 : 65536;
+        int64_t zmin_q16 = (int64_t)ufa_bz_cfg.z_min * 65536 / 1000;
+        int64_t zmax_q16 = (int64_t)ufa_bz_cfg.z_max * 65536 / 1000;
+        uint32_t v = ballistic_z_speed();
+
+        if (target > s) {
+            int64_t step = (int64_t)ufa_bz_cfg.up_rate * 65536 / 1000 * dt_ms / 1000;
+
+            if (ufa_bz_cfg.v_high > 0 && v > ufa_bz_cfg.v_high) {
+                int64_t boost = MIN(4, (int64_t)v * 1000 / (int64_t)ufa_bz_cfg.v_high);
+                step = step * boost / 1000;
+            }
+            s += MAX(step, 1);
+            if (s > target) {
+                s = target;
+            }
+            st->slow_ms = 0;
+        } else if (target < s) {
+            if (v < ufa_bz_cfg.v_low) {
+                st->slow_ms += dt_ms;
+                if (st->slow_ms >= ufa_bz_cfg.t_hold) {
+                    uint32_t over = st->slow_ms - ufa_bz_cfg.t_hold;
+                    int64_t k = ufa_bz_cfg.k_down;
+
+                    k += k * over / MAX(1U, ufa_bz_cfg.t_hold);
+                    if (k > (int64_t)ufa_bz_cfg.k_down_max) {
+                        k = ufa_bz_cfg.k_down_max;
+                    }
+                    int64_t step = k * 65536 / 1000 * dt_ms / 1000;
+
+                    s -= MAX(step, 1);
+                    if (s < target) {
+                        s = target;
+                    }
+                }
+            } else {
+                st->slow_ms = 0;
+            }
+        } else {
+            st->slow_ms = 0;
+        }
+
+        s = CLAMP(s, zmin_q16, zmax_q16);
+        st->scale_q16 = s;
+        gain_q16 = s;
+    }
+
+    g_tel_scale_q16 = (uint32_t)gain_q16;
 
     if (magnitude > 0) {
         int64_t limit_q16 = ((int64_t)32767 << 16) / magnitude;
@@ -812,6 +885,19 @@ static int wa_parse_conf(const char *line, struct wa_config *cfg) {
     uint32_t accel;
     int64_t accel_scale;
     uint32_t accel_max;
+    uint32_t bz_saved[11];
+
+    bz_saved[0] = cfg->bz_enabled;
+    bz_saved[1] = cfg->bz_v_low;
+    bz_saved[2] = cfg->bz_v_high;
+    bz_saved[3] = cfg->bz_k_up;
+    bz_saved[4] = cfg->bz_k_down;
+    bz_saved[5] = cfg->bz_k_down_max;
+    bz_saved[6] = cfg->bz_t_hold;
+    bz_saved[7] = cfg->bz_z_min;
+    bz_saved[8] = cfg->bz_z_max;
+    bz_saved[9] = cfg->bz_up_rate;
+    bz_saved[10] = cfg->bz_out_cap;
 
     if (!wa_parse_int(&p, &mode) || !wa_parse_int(&p, &accel_mode) ||
         !wa_parse_int(&p, &nlevels) || !wa_parse_gain(&p, &accel) ||
@@ -859,6 +945,18 @@ static int wa_parse_conf(const char *line, struct wa_config *cfg) {
     if (*p != '\0') {
         return -EINVAL;
     }
+
+    cfg->bz_enabled = bz_saved[0];
+    cfg->bz_v_low = bz_saved[1];
+    cfg->bz_v_high = bz_saved[2];
+    cfg->bz_k_up = bz_saved[3];
+    cfg->bz_k_down = bz_saved[4];
+    cfg->bz_k_down_max = bz_saved[5];
+    cfg->bz_t_hold = bz_saved[6];
+    cfg->bz_z_min = bz_saved[7];
+    cfg->bz_z_max = bz_saved[8];
+    cfg->bz_up_rate = bz_saved[9];
+    cfg->bz_out_cap = bz_saved[10];
 
     wa_finish_config(cfg);
     return wa_validate_fields(cfg) ? 0 : -EINVAL;
