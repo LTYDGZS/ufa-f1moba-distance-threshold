@@ -20,7 +20,7 @@
  *
  * CDC protocol:
  *   PING
- *   INFO    -> UFA-WINACCEL 27 1 2000000000
+ *   INFO    -> UFA-WINACCEL 28 1 2000000000
  *   GET     -> CFG 27 <enabled> <cap> <x0> <y0> ... <x4> <y4>
  *   CONF <enabled> <cap> <x0> <y0> ... <x4> <y4>   -> OK / ERR range
  *   SAVE / RESET / BOOT / HELP
@@ -51,8 +51,8 @@
 #include <stdint.h>
 #include <string.h>
 
-#define WA_MAGIC 0x57414355u /* "WACU" */
-#define WA_VERSION 27
+#define WA_MAGIC 0x57414356u /* "WACV" */
+#define WA_VERSION 28
 #define WA_MAX_LINE 200
 #define WA_POINTS 5
 #define WA_MAX_VALUE 2000000000
@@ -64,6 +64,8 @@ struct wa_config {
     uint8_t enabled;
     uint8_t reserved;
     uint32_t cap_q16;
+    uint32_t split_q16; /* speed where the linear region starts */
+    uint32_t slope_q16; /* gain per counts/ms in the linear region */
     uint32_t x[WA_POINTS];
     uint32_t y[WA_POINTS];
     uint32_t crc;
@@ -109,6 +111,9 @@ static bool wa_valid(const struct wa_config *cfg) {
     if (cfg->enabled > 1) {
         return false;
     }
+    if (cfg->split_q16 < cfg->x[0] || cfg->split_q16 > cfg->x[WA_POINTS - 1]) {
+        return false;
+    }
     for (int i = 0; i < WA_POINTS; i++) {
         if (cfg->y[i] < 1) {
             return false;
@@ -124,6 +129,8 @@ static void wa_defaults(struct wa_config *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     cfg->enabled = 1;
     cfg->cap_q16 = 0;
+    cfg->split_q16 = 10 << 16;
+    cfg->slope_q16 = 2 << 15; /* 0.2 gain per counts/ms */
     cfg->x[0] = 0;
     cfg->y[0] = 1 << 16;
     cfg->x[1] = 6 << 16;
@@ -369,7 +376,22 @@ static int wa_handle(const struct device *dev, struct input_event *event, uint32
 
     uint32_t mag = wa_isqrt((int64_t)dx * dx + (int64_t)dy * dy);
     uint32_t v_q16 = (uint32_t)(((uint64_t)mag << 16) / dt_ms);
-    int32_t gain = wa_curve(&st->cfg, v_q16);
+    int32_t gain;
+
+    if (v_q16 < st->cfg.split_q16) {
+        /* non-linear region: the draggable curve */
+        gain = wa_curve(&st->cfg, v_q16);
+    } else {
+        /* linear region: straight line from the split value, slope set by the
+         * user, capped at the curve's last point */
+        int32_t base = wa_curve(&st->cfg, st->cfg.split_q16);
+        int64_t lin = base + (((int64_t)st->cfg.slope_q16 * (int32_t)(v_q16 - st->cfg.split_q16)) >> 16);
+
+        if (lin > (int64_t)st->cfg.y[WA_POINTS - 1]) {
+            lin = st->cfg.y[WA_POINTS - 1];
+        }
+        gain = (int32_t)lin;
+    }
 
     g_tel_v = v_q16 >> 16;
     g_tel_gain = (uint32_t)gain;
@@ -488,6 +510,10 @@ static void wa_print_cfg(void) {
     wa_put_int(cfg.enabled);
     wa_puts(" ");
     wa_put_q16(cfg.cap_q16);
+    wa_puts(" ");
+    wa_put_q16(cfg.split_q16);
+    wa_puts(" ");
+    wa_put_q16(cfg.slope_q16);
     for (int i = 0; i < WA_POINTS; i++) {
         wa_puts(" ");
         wa_put_q16(cfg.x[i]);
@@ -547,10 +573,11 @@ static bool wa_parse_num(const char **p, uint32_t *out) {
 
 static bool wa_parse_conf(const char *line, struct wa_config *cfg) {
     const char *p = line + 4;
-    uint32_t enabled, cap;
+    uint32_t enabled, cap, split, slope;
     uint32_t xs[WA_POINTS], ys[WA_POINTS];
 
-    if (!wa_parse_num(&p, &enabled) || !wa_parse_num(&p, &cap)) {
+    if (!wa_parse_num(&p, &enabled) || !wa_parse_num(&p, &cap) ||
+        !wa_parse_num(&p, &split) || !wa_parse_num(&p, &slope)) {
         return false;
     }
     if ((enabled & 0xFFFF) != 0) {
@@ -567,6 +594,8 @@ static bool wa_parse_conf(const char *line, struct wa_config *cfg) {
     }
     cfg->enabled = (uint8_t)(enabled >> 16);
     cfg->cap_q16 = cap;
+    cfg->split_q16 = split;
+    cfg->slope_q16 = slope;
     for (int i = 0; i < WA_POINTS; i++) {
         cfg->x[i] = xs[i];
         cfg->y[i] = ys[i];
@@ -596,7 +625,7 @@ static void wa_line(char *line) {
     if (!strcmp(line, "PING")) {
         wa_puts("PONG\r\n");
     } else if (!strcmp(line, "INFO")) {
-        wa_puts("UFA-WINACCEL 27 1 2000000000\r\n");
+        wa_puts("UFA-WINACCEL 28 1 2000000000\r\n");
     } else if (!strcmp(line, "GET")) {
         wa_print_cfg();
     } else if (!strcmp(line, "SAVE")) {
@@ -656,7 +685,7 @@ static void wa_cmd_thread(void *a, void *b, void *c) {
     while (!device_is_ready(wa_uart)) {
         k_msleep(100);
     }
-    wa_puts("UFA-WINACCEL 27 ready\r\n");
+    wa_puts("UFA-WINACCEL 28 ready\r\n");
 
     while (1) {
         uint8_t ch;
