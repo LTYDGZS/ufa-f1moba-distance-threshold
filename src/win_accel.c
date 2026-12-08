@@ -7,14 +7,14 @@
  *
  *     mag   = sqrt(dx*dx + dy*dy)
  *     curve = spline5(mag)                 // 5 draggable control points
- *     accel = 1 + acceleration * (x / acceleration_scale)   // mode 1/2
+ *     accel = XP thresholds on x                           // mode 1/2
  *     gain  = curve * accel                // clamped by acceleration_max
  *     out   = clamp(dx*gain), clamp(dy*gain)
  *
  * Acceleration modes:
  *   0 off       accel = 1
  *   1 speed     x = mag (counts of this report)
- *   2 distance  x = accumulated |delta| since the axis last paused (idle_ms)
+ *   2 distance  x = accumulated |delta| since the last direction reversal
  *   3 fixed     accel = acceleration
  *
  * Telemetry: while enabled, the firmware prints "TEL <speed> <gain>" every
@@ -24,7 +24,7 @@
  *   PING
  *   INFO
  *   GET
- *   CONF <mode> <idle_ms> <accel_mode> <accel> <accel_scale> <accel_max>
+ *   CONF <mode> <accel_mode> <xp_mode> <t1> <t2> <m1> <m2>
  *        <x0> <g0> ... <x4> <g4>
  *   SAVE / RESET / BOOT
  */
@@ -54,8 +54,8 @@
 #include <stdint.h>
 #include <string.h>
 
-#define WA_MAGIC 0x57414345u /* "WACE" */
-#define WA_VERSION 14
+#define WA_MAGIC 0x57414346u /* "WACF" */
+#define WA_VERSION 15
 #define WA_MAX_LINE 220
 #define WA_POINTS 5
 #define WA_MAX_MULT_Q16 ((int64_t)65535 << 16)
@@ -64,13 +64,14 @@
 struct wa_config {
     uint32_t magic;
     uint16_t version;
-    uint8_t mode; /* 0 off, 1 on */
-    uint8_t accel_mode;
-    uint16_t idle_ms;
-    uint16_t reserved;
-    uint32_t accel_q16;
-    uint32_t accel_scale;
-    uint32_t accel_max_q16;
+    uint8_t mode;       /* 0 off, 1 on */
+    uint8_t accel_mode; /* 0 off, 1 speed, 2 distance, 3 fixed */
+    uint8_t xp_mode;    /* 1 = single threshold, 2 = double threshold */
+    uint8_t reserved;
+    uint32_t threshold1;
+    uint32_t threshold2;
+    uint32_t mult1_q16;
+    uint32_t mult2_q16;
     uint32_t curve_x[WA_POINTS];
     uint32_t curve_gain_q16[WA_POINTS];
     uint32_t crc;
@@ -80,8 +81,9 @@ struct wa_state {
     uint32_t cfg_gen;
     int32_t rem_x;
     int32_t rem_y;
-    uint64_t last_move_us;
     uint64_t distance;
+    int32_t last_dx;
+    int32_t last_dy;
     bool have_x;
     bool have_y;
     int32_t pending_dx;
@@ -119,21 +121,13 @@ static bool wa_gain_valid(uint32_t gain_q16) {
 }
 
 static bool wa_validate_fields(const struct wa_config *cfg) {
-    if (cfg->mode > 1 || cfg->accel_mode > 3) {
+    if (cfg->mode > 1 || cfg->accel_mode > 3 || cfg->xp_mode < 1 || cfg->xp_mode > 2) {
         return false;
     }
-    if (cfg->idle_ms > 1000) {
+    if (cfg->threshold1 > WA_MAX_SPEED || cfg->threshold2 > WA_MAX_SPEED) {
         return false;
     }
-    if (cfg->accel_mode == 1 || cfg->accel_mode == 2) {
-        if (cfg->accel_scale == 0) {
-            return false;
-        }
-    }
-    if (cfg->accel_max_q16 < 65536 || (int64_t)cfg->accel_max_q16 > WA_MAX_MULT_Q16) {
-        return false;
-    }
-    if ((int64_t)cfg->accel_q16 > WA_MAX_MULT_Q16) {
+    if (!wa_gain_valid(cfg->mult1_q16) || !wa_gain_valid(cfg->mult2_q16)) {
         return false;
     }
     for (int i = 0; i < WA_POINTS; i++) {
@@ -164,10 +158,11 @@ static void wa_defaults(struct wa_config *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     cfg->mode = 1;
     cfg->accel_mode = 0;
-    cfg->idle_ms = 80;
-    cfg->accel_q16 = 32768; /* 0.5 */
-    cfg->accel_scale = 10;
-    cfg->accel_max_q16 = 4 << 16;
+    cfg->xp_mode = 2;
+    cfg->threshold1 = 6;
+    cfg->threshold2 = 10;
+    cfg->mult1_q16 = 2 << 16;
+    cfg->mult2_q16 = 4 << 16;
     cfg->curve_x[0] = 0;
     cfg->curve_gain_q16[0] = 65536;
     cfg->curve_x[1] = 6;
@@ -329,35 +324,30 @@ static int64_t wa_curve_gain(const struct wa_config *cfg, uint32_t speed) {
     return out;
 }
 
-/* acceleration layer: 1 + accel * (x / scale), clamped to [1, max] */
+/*
+ * Acceleration layer = Windows XP DoMouseAccel thresholds.
+ *
+ *   accel_mode 0: off
+ *   accel_mode 1: x = this report's vector length
+ *   accel_mode 2: x = accumulated distance since the last direction reversal
+ *   accel_mode 3: fixed multiplier (mult1)
+ *
+ *   if (x > T1) { accel = M1; if (xp_mode == 2 && x > T2) accel = M2; }
+ */
 static int64_t wa_accel_gain(const struct wa_config *cfg, uint64_t x) {
-    int64_t gain;
-
-    switch (cfg->accel_mode) {
-    case 1: /* speed */
-    case 2: /* distance */
-        if (cfg->accel_scale == 0) {
-            return 65536;
-        }
-        gain = 65536 + (int64_t)(((uint64_t)cfg->accel_q16 * x) / cfg->accel_scale);
-        break;
-    case 3: /* fixed */
-        gain = (int64_t)cfg->accel_q16;
-        break;
-    default:
+    if (cfg->accel_mode == 0) {
         return 65536;
     }
-
-    if (gain < 65536) {
-        gain = 65536;
+    if (cfg->accel_mode == 3) {
+        return (int64_t)cfg->mult1_q16;
     }
-    if (gain > (int64_t)cfg->accel_max_q16) {
-        gain = (int64_t)cfg->accel_max_q16;
+    if (cfg->threshold1 > 0 && x > (uint64_t)cfg->threshold1) {
+        if (cfg->xp_mode == 2 && cfg->threshold2 > 0 && x > (uint64_t)cfg->threshold2) {
+            return (int64_t)cfg->mult2_q16;
+        }
+        return (int64_t)cfg->mult1_q16;
     }
-    if (gain > WA_MAX_MULT_Q16) {
-        gain = WA_MAX_MULT_Q16;
-    }
-    return gain;
+    return 65536;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -420,6 +410,8 @@ static void wa_refresh_config(struct wa_state *st) {
     st->rem_x = 0;
     st->rem_y = 0;
     st->distance = 0;
+    st->last_dx = 0;
+    st->last_dy = 0;
 }
 
 static int wa_handle_event(const struct device *dev, struct input_event *event, uint32_t param1,
@@ -464,17 +456,15 @@ static int wa_handle_event(const struct device *dev, struct input_event *event, 
     st->have_x = false;
     st->have_y = false;
 
-    uint64_t now = wa_now_us();
-
-    if (now - st->last_move_us > (uint64_t)st->cfg.idle_ms * 1000ULL) {
-        st->rem_x = 0;
-        st->rem_y = 0;
-        st->distance = 0;
-    }
-    st->last_move_us = now;
-
     uint32_t magnitude = wa_isqrt64((int64_t)dx * dx + (int64_t)dy * dy);
     int64_t curve_q16 = wa_curve_gain(&st->cfg, magnitude);
+
+    /* distance mode: accumulate until the direction reverses */
+    if ((int64_t)dx * st->last_dx + (int64_t)dy * st->last_dy < 0) {
+        st->distance = 0;
+    }
+    st->last_dx = dx;
+    st->last_dy = dy;
 
     if (st->cfg.accel_mode == 2) {
         st->distance += magnitude;
@@ -589,15 +579,17 @@ static void wa_print_config(void) {
     wa_puts(" ");
     wa_put_int(cfg.mode);
     wa_puts(" ");
-    wa_put_int(cfg.idle_ms);
-    wa_puts(" ");
     wa_put_int(cfg.accel_mode);
     wa_puts(" ");
-    wa_put_gain(cfg.accel_q16);
+    wa_put_int(cfg.xp_mode);
     wa_puts(" ");
-    wa_put_int(cfg.accel_scale);
+    wa_put_int(cfg.threshold1);
     wa_puts(" ");
-    wa_put_gain(cfg.accel_max_q16);
+    wa_put_int(cfg.threshold2);
+    wa_puts(" ");
+    wa_put_gain(cfg.mult1_q16);
+    wa_puts(" ");
+    wa_put_gain(cfg.mult2_q16);
 
     for (int i = 0; i < WA_POINTS; i++) {
         wa_puts(" ");
@@ -683,25 +675,27 @@ static bool wa_parse_gain(const char **cursor, uint32_t *out) {
 static int wa_parse_conf(const char *line, struct wa_config *cfg) {
     const char *p = line + 4;
     int64_t mode;
-    int64_t idle_ms;
     int64_t accel_mode;
-    uint32_t accel;
-    int64_t accel_scale;
-    uint32_t accel_max;
+    int64_t xp_mode;
+    int64_t t1;
+    int64_t t2;
+    uint32_t m1;
+    uint32_t m2;
 
-    if (!wa_parse_int(&p, &mode) || !wa_parse_int(&p, &idle_ms) ||
-        !wa_parse_int(&p, &accel_mode) || !wa_parse_gain(&p, &accel) ||
-        !wa_parse_int(&p, &accel_scale) || !wa_parse_gain(&p, &accel_max)) {
+    if (!wa_parse_int(&p, &mode) || !wa_parse_int(&p, &accel_mode) ||
+        !wa_parse_int(&p, &xp_mode) || !wa_parse_int(&p, &t1) || !wa_parse_int(&p, &t2) ||
+        !wa_parse_gain(&p, &m1) || !wa_parse_gain(&p, &m2)) {
         return -EINVAL;
     }
 
     memset(cfg, 0, sizeof(*cfg));
     cfg->mode = (uint8_t)MIN(mode, 1);
-    cfg->idle_ms = (uint16_t)MIN(idle_ms, 1000);
     cfg->accel_mode = (uint8_t)MIN(accel_mode, 3);
-    cfg->accel_q16 = accel;
-    cfg->accel_scale = (uint32_t)accel_scale;
-    cfg->accel_max_q16 = accel_max;
+    cfg->xp_mode = (uint8_t)MIN(xp_mode, 2);
+    cfg->threshold1 = (uint32_t)t1;
+    cfg->threshold2 = (uint32_t)t2;
+    cfg->mult1_q16 = m1;
+    cfg->mult2_q16 = m2;
 
     for (int i = 0; i < WA_POINTS; i++) {
         int64_t x;
@@ -747,7 +741,7 @@ static void wa_process_line(char *line) {
     if (!strcmp(line, "PING")) {
         wa_puts("PONG\r\n");
     } else if (!strcmp(line, "INFO")) {
-        wa_puts("UFA-WINACCEL 14 5 2000000000\r\n");
+        wa_puts("UFA-WINACCEL 15 5 2000000000\r\n");
     } else if (!strcmp(line, "GET")) {
         wa_print_config();
     } else if (!strcmp(line, "SAVE")) {
@@ -794,7 +788,7 @@ static void wa_process_line(char *line) {
         sys_reboot(SYS_REBOOT_WARM);
 #endif
     } else if (!strcmp(line, "HELP")) {
-        wa_puts("PING | INFO | GET | CONF <mode> <idle> <amode> <accel> <ascale> <amax> "
+        wa_puts("PING | INFO | GET | CONF <mode> <amode> <xpmode> <t1> <t2> <m1> <m2> "
                 "<x0> <g0> ... <x4> <g4> | SAVE | RESET | BOOT\r\n");
     } else {
         wa_puts("ERR cmd\r\n");
@@ -812,7 +806,7 @@ static void wa_cmd_thread(void *unused1, void *unused2, void *unused3) {
     while (!device_is_ready(wa_uart)) {
         k_msleep(100);
     }
-    wa_puts("UFA-WINACCEL 14 ready\r\n");
+    wa_puts("UFA-WINACCEL 15 ready\r\n");
 
     while (1) {
         uint8_t ch;
