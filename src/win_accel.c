@@ -53,8 +53,8 @@
 #include <stdint.h>
 #include <string.h>
 
-#define WA_MAGIC 0x57414341u /* "WACA" */
-#define WA_VERSION 10
+#define WA_MAGIC 0x57414342u /* "WACB" */
+#define WA_VERSION 11
 #define WA_MAX_LINE 128
 #define WA_MAX_THRESHOLD 2000000000u
 
@@ -198,21 +198,42 @@ SETTINGS_STATIC_HANDLER_DEFINE(wa_cfg, "wa", NULL, wa_settings_load_cb, NULL, NU
 /* Mathematics                                                               */
 /* ------------------------------------------------------------------------- */
 
-static int32_t wa_scale_value(int32_t value, int64_t gain_q16, int32_t *remainder) {
-    int64_t scaled = (int64_t)value * gain_q16 + *remainder;
-    int32_t out = (int32_t)(scaled >> 16);
+/*
+ * Scaling with phase/step compensation.
+ *
+ *  - Round half away from zero, so +d and -d with the same gain produce
+ *    mirrored output instead of the floor() bias negative movement used to get.
+ *  - Keep the fractional part as a signed carry.  It survives direction
+ *    changes, so repeated back-and-forth strokes add up exactly instead of
+ *    dropping up to one count per reversal.
+ *  - The carry is bounded to +/-0.5 count; it cannot wind up into a jump.
+ */
+static int32_t wa_scale_value(int32_t value, int64_t gain_q16, int32_t *carry) {
+    int64_t scaled = (int64_t)value * gain_q16 + *carry;
+    int64_t out;
+
+    if (scaled >= 0) {
+        out = (scaled + 32768) >> 16;
+    } else {
+        out = -(((-scaled) + 32768) >> 16);
+    }
 
     if (out > 32767) {
-        *remainder = 0;
-        return 32767;
+        out = 32767;
     }
     if (out < -32767) {
-        *remainder = 0;
-        return -32767;
+        out = -32767;
     }
 
-    *remainder = (int32_t)(scaled - ((int64_t)out << 16));
-    return out;
+    *carry = (int32_t)(scaled - (out << 16));
+    if (*carry > 32768) {
+        *carry = 32768;
+    }
+    if (*carry < -32768) {
+        *carry = -32768;
+    }
+
+    return (int32_t)out;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -237,6 +258,21 @@ static int32_t wa_apply_axis(struct wa_state *st, int32_t delta, int32_t *remain
     }
     if (gain_q16 < 1) {
         gain_q16 = 1;
+    }
+
+    /*
+     * Saturation compensation: never let |delta * gain| exceed the HID int16
+     * range.  Clamping after the multiply would silently drop the excess, so a
+     * fast stroke would travel less than asked while the return stroke is
+     * exact - that is the asymmetry that shows up as drift when jiggling.
+     * Capping the gain keeps the stroke proportional instead.
+     */
+    if (magnitude > 0) {
+        int64_t limit_q16 = ((int64_t)32767 << 16) / magnitude;
+
+        if (gain_q16 > limit_q16) {
+            gain_q16 = limit_q16;
+        }
     }
 
     return wa_scale_value(delta, gain_q16, remainder);
@@ -527,7 +563,7 @@ static void wa_process_line(char *line) {
     if (!strcmp(line, "PING")) {
         wa_puts("PONG\r\n");
     } else if (!strcmp(line, "INFO")) {
-        wa_puts("UFA-WINACCEL 10 1 2000000000\r\n");
+        wa_puts("UFA-WINACCEL 11 1 2000000000\r\n");
     } else if (!strcmp(line, "GET")) {
         wa_print_config();
     } else if (!strcmp(line, "SAVE")) {
@@ -592,7 +628,7 @@ static void wa_cmd_thread(void *unused1, void *unused2, void *unused3) {
     while (!device_is_ready(wa_uart)) {
         k_msleep(100);
     }
-    wa_puts("UFA-WINACCEL 10 ready\r\n");
+    wa_puts("UFA-WINACCEL 11 ready\r\n");
 
     while (1) {
         uint8_t ch;
