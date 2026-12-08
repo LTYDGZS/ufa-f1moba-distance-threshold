@@ -57,8 +57,8 @@
 #include <stdint.h>
 #include <string.h>
 
-#define WA_MAGIC 0x5741434Au /* "WACJ" */
-#define WA_VERSION 19
+#define WA_MAGIC 0x5741434Bu /* "WACK" */
+#define WA_VERSION 20
 #define WA_MAX_LINE 240
 #define WA_POINTS 5
 #define WA_MAX_LEVELS 4
@@ -90,6 +90,7 @@ struct wa_config {
     uint32_t bz_z_max;
     uint32_t bz_up_rate;
     uint32_t bz_out_cap;
+    uint32_t game_mode;
     uint32_t crc;
 };
 
@@ -237,6 +238,7 @@ static void wa_defaults(struct wa_config *cfg) {
     cfg->bz_z_max = 4000;
     cfg->bz_up_rate = 3000;
     cfg->bz_out_cap = 127;
+    cfg->game_mode = 0;
     wa_finish_config(cfg);
 }
 
@@ -588,12 +590,36 @@ static int wa_handle_event(const struct device *dev, struct input_event *event, 
         st->distance += magnitude;
     }
 
-    uint64_t accel_x = (st->cfg.accel_mode == 2) ? st->distance : magnitude;
-    int64_t smooth_q16 = wa_smooth_gain(&st->cfg, accel_x);
-    int64_t xp_q16 = wa_xp_gain(&st->cfg, accel_x);
-    int64_t gain_q16 = (curve_q16 * smooth_q16) >> 16;
+    /*
+     * The three modes are independent computations, not three ways to feed the
+     * same formula:
+     *   0 off       target = curve(mag)                       (curve only)
+     *   1 speed     target = curve(mag) * smooth(mag) * xp(mag)
+     *   2 distance  target = smooth(distance) * xp(distance)   (no curve)
+     *   3 fixed     target = acceleration                      (constant)
+     */
+    int64_t gain_q16;
 
-    gain_q16 = (gain_q16 * xp_q16) >> 16;
+    if (st->cfg.accel_mode == 3) {
+        gain_q16 = (int64_t)st->cfg.accel_q16;
+    } else if (st->cfg.accel_mode == 2) {
+        int64_t smooth_q16 = wa_smooth_gain(&st->cfg, st->distance);
+        int64_t xp_q16 = wa_xp_gain(&st->cfg, st->distance);
+
+        gain_q16 = (smooth_q16 * xp_q16) >> 16;
+    } else if (st->cfg.accel_mode == 1) {
+        int64_t smooth_q16 = wa_smooth_gain(&st->cfg, magnitude);
+        int64_t xp_q16 = wa_xp_gain(&st->cfg, magnitude);
+
+        gain_q16 = (curve_q16 * smooth_q16) >> 16;
+        gain_q16 = (gain_q16 * xp_q16) >> 16;
+    } else {
+        gain_q16 = curve_q16;
+    }
+
+    if (gain_q16 < 1) {
+        gain_q16 = 1;
+    }
 
     /*
      * Scale state machine.
@@ -683,6 +709,10 @@ static int wa_handle_event(const struct device *dev, struct input_event *event, 
     /* Game-mode safety: a single report may not teleport the pointer out of a
      * clipped game window, which is what makes the desktop cursor reappear. */
     int32_t cap = (int32_t)ufa_bz_cfg.out_cap;
+
+    if (g_cfg.game_mode != 0 && (cap == 0 || cap > 32)) {
+        cap = 32;
+    }
 
     if (cap > 0) {
         out_x = CLAMP(out_x, -cap, cap);
@@ -984,9 +1014,26 @@ static void wa_process_line(char *line) {
     if (!strcmp(line, "PING")) {
         wa_puts("PONG\r\n");
     } else if (!strcmp(line, "INFO")) {
-        wa_puts("UFA-WINACCEL 19 5 2000000000\r\n");
+        wa_puts("UFA-WINACCEL 20 5 2000000000\r\n");
     } else if (!strcmp(line, "GET")) {
         wa_print_config();
+    } else if (!strcmp(line, "GETM")) {
+        wa_puts("GM ");
+        wa_put_int(g_cfg.game_mode);
+        wa_puts("\r\n");
+    } else if (!strncmp(line, "GM ", 3)) {
+        struct wa_config cfg;
+        const char *p = line + 2;
+        int64_t v;
+
+        if (!wa_snapshot(&cfg)) {
+            wa_puts("ERR busy\r\n");
+        } else if (!wa_parse_int(&p, &v)) {
+            wa_puts("ERR range\r\n");
+        } else {
+            cfg.game_mode = (uint32_t)MIN(v, 1);
+            wa_commit(&cfg);
+        }
     } else if (!strcmp(line, "GETZ")) {
         struct wa_config cfg;
 
@@ -1112,7 +1159,7 @@ static void wa_cmd_thread(void *unused1, void *unused2, void *unused3) {
     while (!device_is_ready(wa_uart)) {
         k_msleep(100);
     }
-    wa_puts("UFA-WINACCEL 19 ready\r\n");
+    wa_puts("UFA-WINACCEL 20 ready\r\n");
 
     while (1) {
         uint8_t ch;
@@ -1148,7 +1195,7 @@ static void wa_tel_thread(void *a, void *b, void *c) {
 
     while (1) {
         k_msleep(25);
-        if (g_cfg.mode == 0) {
+        if (g_cfg.mode == 0 || g_cfg.game_mode != 0) {
             continue;
         }
         k_mutex_lock(&wa_tx_mutex, K_FOREVER);
