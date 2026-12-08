@@ -130,7 +130,7 @@ static void wa_defaults(struct wa_config *cfg) {
     cfg->enabled = 1;
     cfg->cap_q16 = 0;
     cfg->split_q16 = 10 << 16;
-    cfg->slope_q16 = 2 << 15; /* 0.2 gain per counts/ms */
+    cfg->slope_q16 = (2 << 16) / 10; /* 0.2 gain per counts/ms */
     cfg->x[0] = 0;
     cfg->y[0] = 1 << 16;
     cfg->x[1] = 6 << 16;
