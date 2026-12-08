@@ -20,7 +20,7 @@
  *
  * CDC protocol:
  *   PING
- *   INFO    -> UFA-WINACCEL 39 1 2000000000
+ *   INFO    -> UFA-WINACCEL 40 1 2000000000
  *   GET     -> CFG 27 <enabled> <cap> <x0> <y0> ... <x4> <y4>
  *   CONF <enabled> <cap> <x0> <y0> ... <x4> <y4>   -> OK / ERR range
  *   SAVE / RESET / BOOT / HELP
@@ -51,8 +51,8 @@
 #include <stdint.h>
 #include <string.h>
 
-#define WA_MAGIC 0x57414436u /* "WAD6" */
-#define WA_VERSION 39
+#define WA_MAGIC 0x57414437u /* "WAD7" */
+#define WA_VERSION 40
 #define WA_MAX_LINE 200
 #define WA_POINTS 5
 #define WA_MAX_VALUE 2000000000
@@ -93,6 +93,8 @@ struct wa_state {
     int32_t rem_x;
     int32_t rem_y;
     int32_t prev_gain;
+    int32_t prev_gain_x;
+    int32_t prev_gain_y;
     bool have_x;
     bool have_y;
     int32_t dx;
@@ -396,6 +398,69 @@ static void wa_refresh(struct wa_state *st) {
     st->rem_y = 0;
 }
 
+
+/* XP mode: piecewise threshold gain for one axis */
+static int32_t wa_xp_gain(const struct wa_config *cfg, uint32_t speed_q16) {
+    int32_t t1 = (int32_t)cfg->xp_t1_q16;
+    int32_t t2 = (int32_t)cfg->xp_t2_q16;
+    int32_t g1 = (int32_t)cfg->xp_accel_q16;
+    int32_t g2 = (int32_t)cfg->xp_speed_q16;
+
+    if ((int32_t)speed_q16 <= t1) {
+        return 65536;
+    }
+    if (t2 <= t1 || (int32_t)speed_q16 >= t2) {
+        return g2;
+    }
+    return g1 + (int32_t)(((int64_t)(g2 - g1) * ((int32_t)speed_q16 - t1)) / (t2 - t1));
+}
+
+/* shared post-processing: sensitivity, max rate, decay, staircase */
+static int32_t wa_finish_gain(const struct wa_config *cfg, uint32_t v_q16, int32_t gain,
+                              int32_t *prev, uint32_t dt_ms) {
+    gain = (int32_t)(((int64_t)gain * cfg->sens_q16) >> 16);
+
+    if (cfg->max_gain_q16 > 0 && gain > (int32_t)cfg->max_gain_q16) {
+        gain = (int32_t)cfg->max_gain_q16;
+    }
+
+    if (cfg->decay_q16 > 0) {
+        bool active = true;
+
+        if (cfg->decay_thr1_q16 > 0 && v_q16 < cfg->decay_thr1_q16) {
+            active = false;
+        }
+        if (cfg->decay_thr2_q16 > 0 && v_q16 > cfg->decay_thr2_q16) {
+            active = false;
+        }
+        if (active) {
+            int64_t step = ((int64_t)cfg->decay_q16 * (int32_t)dt_ms) >> 16;
+            int32_t floor_gain;
+
+            if (cfg->decay_mode == 0) {
+                floor_gain = *prev - (int32_t)step;
+            } else {
+                floor_gain = (int32_t)(((int64_t)(*prev) * (65536 - step)) >> 16);
+            }
+            if (floor_gain < 65536) {
+                floor_gain = 65536;
+            }
+            if (gain < floor_gain) {
+                gain = floor_gain;
+            }
+        }
+    }
+    *prev = gain;
+
+    if (cfg->step_q16 > 0) {
+        gain = (gain / (int32_t)cfg->step_q16) * (int32_t)cfg->step_q16;
+        if (gain < 65536) {
+            gain = 65536;
+        }
+    }
+    return gain;
+}
+
 static int wa_handle(const struct device *dev, struct input_event *event, uint32_t p1,
                      uint32_t p2, struct zmk_input_processor_state *state) {
     ARG_UNUSED(dev);
@@ -446,6 +511,34 @@ static int wa_handle(const struct device *dev, struct input_event *event, uint32
 
     if (dt_ms > 10) {
         dt_ms = 10;
+    }
+
+    if (st->cfg.mode) {
+        /* XP mode: each axis is accelerated on its own, using its own speed */
+        uint32_t vx = (uint32_t)(((uint64_t)ABS(dx) << 16) / dt_ms);
+        uint32_t vy = (uint32_t)(((uint64_t)ABS(dy) << 16) / dt_ms);
+        int32_t gx = wa_finish_gain(&st->cfg, vx, wa_xp_gain(&st->cfg, vx),
+                                    &st->prev_gain_x, dt_ms);
+        int32_t gy = wa_finish_gain(&st->cfg, vy, wa_xp_gain(&st->cfg, vy),
+                                    &st->prev_gain_y, dt_ms);
+        int32_t ox = wa_scale(dx, gx, &st->rem_x);
+        int32_t oy = wa_scale(dy, gy, &st->rem_y);
+
+        if (st->cfg.cap_q16 > 0) {
+            int32_t cap = (int32_t)(st->cfg.cap_q16 >> 16);
+
+            if (cap < 1) {
+                cap = 1;
+            }
+            ox = CLAMP(ox, -cap, cap);
+            oy = CLAMP(oy, -cap, cap);
+        }
+        if (ox != 0 || oy != 0) {
+            zmk_hid_mouse_movement_set((int16_t)ox, (int16_t)oy);
+            zmk_endpoint_send_mouse_report();
+            zmk_hid_mouse_movement_set(0, 0);
+        }
+        return ZMK_INPUT_PROC_STOP;
     }
 
     uint32_t mag = wa_isqrt((int64_t)dx * dx + (int64_t)dy * dy);
@@ -877,7 +970,7 @@ static void wa_line(char *line) {
     if (!strcmp(line, "PING")) {
         wa_puts("PONG\r\n");
     } else if (!strcmp(line, "INFO")) {
-        wa_puts("UFA-WINACCEL 39 1 2000000000\r\n");
+        wa_puts("UFA-WINACCEL 40 1 2000000000\r\n");
     } else if (!strcmp(line, "GET")) {
         wa_print_cfg();
     } else if (!strcmp(line, "SAVE")) {
@@ -937,7 +1030,7 @@ static void wa_cmd_thread(void *a, void *b, void *c) {
     while (!device_is_ready(wa_uart)) {
         k_msleep(100);
     }
-    wa_puts("UFA-WINACCEL 39 ready\r\n");
+    wa_puts("UFA-WINACCEL 40 ready\r\n");
 
     while (1) {
         uint8_t ch;
