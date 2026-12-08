@@ -54,13 +54,15 @@
 #include <zmk/endpoints.h>
 #include <zmk/hid.h>
 
+#include "ufa_zoom.h"
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
-#define WA_MAGIC 0x5741434Du /* "WACM" */
-#define WA_VERSION 21
+#define WA_MAGIC 0x5741434Fu /* "WACO" */
+#define WA_VERSION 22
 #define WA_MAX_LINE 160
 #define WA_MAX_VALUE 2000000000
 #define ZOOM_UNIT (1 << 16) /* zoom factor 1.0 */
@@ -75,6 +77,7 @@ struct wa_config {
     uint32_t m1_q16;
     uint32_t m2_q16;
     uint32_t accel_q16; /* mouseaccel ramp */
+    uint32_t zoom[16];  /* zoom_state runtime tunables */
     uint32_t crc;
 };
 
@@ -132,6 +135,11 @@ static bool wa_valid(const struct wa_config *cfg) {
     if (cfg->m1_q16 == 0 || cfg->m2_q16 == 0) {
         return false;
     }
+    if (cfg->zoom[0] > 1 || cfg->zoom[2] >= cfg->zoom[3] || cfg->zoom[7] > 1000 ||
+        cfg->zoom[8] > 1000 || cfg->zoom[9] > 5000 || cfg->zoom[13] >= cfg->zoom[14] ||
+        cfg->zoom[15] > 1000) {
+        return false;
+    }
     return true;
 }
 
@@ -146,11 +154,31 @@ static void wa_defaults(struct wa_config *cfg) {
     wa_finish(cfg);
 }
 
+static void wa_publish_zoom(const struct wa_config *cfg) {
+    ufa_zoom_cfg.enabled = cfg->zoom[0];
+    ufa_zoom_cfg.zoom_gain = cfg->zoom[1];
+    ufa_zoom_cfg.v_low = cfg->zoom[2];
+    ufa_zoom_cfg.v_high = cfg->zoom[3];
+    ufa_zoom_cfg.k_in = cfg->zoom[4];
+    ufa_zoom_cfg.k_out = cfg->zoom[5];
+    ufa_zoom_cfg.accum = cfg->zoom[6];
+    ufa_zoom_cfg.t_in = cfg->zoom[7];
+    ufa_zoom_cfg.t_out = cfg->zoom[8];
+    ufa_zoom_cfg.t_cool = cfg->zoom[9];
+    ufa_zoom_cfg.hyst = cfg->zoom[10];
+    ufa_zoom_cfg.rate_in = cfg->zoom[11];
+    ufa_zoom_cfg.rate_out = cfg->zoom[12];
+    ufa_zoom_cfg.zf_min = cfg->zoom[13];
+    ufa_zoom_cfg.zf_max = cfg->zoom[14];
+    ufa_zoom_cfg.alpha = cfg->zoom[15];
+}
+
 static void wa_publish(const struct wa_config *cfg) {
     g_cfg_seq++;
     barrier_dmem_fence_full();
     memcpy(&g_cfg, cfg, sizeof(g_cfg));
     barrier_dmem_fence_full();
+    wa_publish_zoom(cfg);
     g_cfg_seq++;
 }
 
@@ -600,6 +628,43 @@ static void wa_line(char *line) {
         wa_puts("PONG\r\n");
     } else if (!strcmp(line, "INFO")) {
         wa_puts("UFA-WINACCEL 21 1 2000000000\r\n");
+    } else if (!strcmp(line, "ZGET")) {
+        struct wa_config cfg;
+
+        if (!wa_snapshot(&cfg)) {
+            wa_puts("ERR busy\r\n");
+        } else {
+            wa_puts("ZCFG");
+            for (int i = 0; i < 16; i++) {
+                wa_puts(" ");
+                wa_put_int(cfg.zoom[i]);
+            }
+            wa_puts("\r\n");
+        }
+    } else if (!strncmp(line, "ZCFG ", 5)) {
+        struct wa_config cfg;
+        const char *p = line + 4;
+        int64_t v[16];
+        bool ok = true;
+
+        if (!wa_snapshot(&cfg)) {
+            wa_puts("ERR busy\r\n");
+            return;
+        }
+        for (int i = 0; i < 16; i++) {
+            if (!wa_parse_int(&p, &v[i])) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok || v[0] > 1) {
+            wa_puts("ERR range\r\n");
+        } else {
+            for (int i = 0; i < 16; i++) {
+                cfg.zoom[i] = (uint32_t)v[i];
+            }
+            wa_commit(&cfg);
+        }
     } else if (!strcmp(line, "GET")) {
         wa_print_cfg();
     } else if (!strcmp(line, "SAVE")) {
@@ -660,7 +725,7 @@ static void wa_cmd_thread(void *a, void *b, void *c) {
     while (!device_is_ready(wa_uart)) {
         k_msleep(100);
     }
-    wa_puts("UFA-WINACCEL 21 ready\r\n");
+    wa_puts("UFA-WINACCEL 22 ready\r\n");
 
     while (1) {
         uint8_t ch;

@@ -40,15 +40,20 @@
 
 #include <drivers/input_processor.h>
 
+#include "ufa_zoom.h"
+
 #include <stdbool.h>
 #include <stdint.h>
 
 #define ZOOM_UNIT_Q16 (1 << 16)
-#define ZOOM_ALPHA (CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE_ALPHA_MILLI)
 #define ZOOM_MILLI_TO_Q16(v) ((int32_t)(((int64_t)(v) * 65536) / 1000))
-#define ZOOM_V_LOW ZOOM_MILLI_TO_Q16(CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE_V_LOW_MILLI)
-#define ZOOM_V_HIGH ZOOM_MILLI_TO_Q16(CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE_V_HIGH_MILLI)
-#define ZOOM_HYST ZOOM_MILLI_TO_Q16(CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE_HYSTERESIS_MILLI)
+
+volatile struct ufa_zoom_params ufa_zoom_cfg = {
+    .enabled = 1, .zoom_gain = 2000, .v_low = 3000, .v_high = 15000,
+    .k_in = 500, .k_out = 2500, .accum = 1000, .t_in = 10, .t_out = 20,
+    .t_cool = 150, .hyst = 500, .rate_in = 8000, .rate_out = 16000,
+    .zf_min = 500, .zf_max = 4000, .alpha = 400,
+};
 
 enum zoom_state {
     ZOOM_IDLE = 0,
@@ -99,8 +104,8 @@ static uint32_t zoom_isqrt(uint64_t value) {
 }
 
 static void zoom_set_factor(struct zoom_ctx *ctx, int32_t value) {
-    int32_t lo = ZOOM_MILLI_TO_Q16(CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE_ZF_MIN_MILLI);
-    int32_t hi = ZOOM_MILLI_TO_Q16(CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE_ZF_MAX_MILLI);
+    int32_t lo = ZOOM_MILLI_TO_Q16(ufa_zoom_cfg.zf_min);
+    int32_t hi = ZOOM_MILLI_TO_Q16(ufa_zoom_cfg.zf_max);
 
     if (value < lo) {
         value = lo;
@@ -135,31 +140,41 @@ static void zoom_reset_ctx(struct zoom_ctx *ctx) {
 }
 
 static void zoom_step(struct zoom_ctx *ctx, uint32_t v_raw_q16, bool moving, uint32_t dt_ms) {
+    const struct ufa_zoom_params *cfg = (const struct ufa_zoom_params *)&ufa_zoom_cfg;
     int32_t dz = 0;
 
+    if (!cfg->enabled) {
+        ctx->state = ZOOM_IDLE;
+        ctx->enter_ms = 0;
+        ctx->out_ms = 0;
+        return;
+    }
+
+    const int32_t v_low = ZOOM_MILLI_TO_Q16(cfg->v_low);
+    const int32_t v_high = ZOOM_MILLI_TO_Q16(cfg->v_high);
+    const int32_t hyst = ZOOM_MILLI_TO_Q16(cfg->hyst);
+    const uint32_t alpha = cfg->alpha;
+
     /* low pass */
-    int32_t v = ((int64_t)ZOOM_ALPHA * v_raw_q16 + (int64_t)(1000 - ZOOM_ALPHA) * ctx->v_prev_q16) /
-                1000;
+    int32_t v = ((int64_t)alpha * v_raw_q16 + (int64_t)(1000 - alpha) * ctx->v_prev_q16) / 1000;
 
     ctx->v_prev_q16 = v;
 
-    /* ---- transitions only; the rate is computed after them so the very frame
-     * that enters a zoom state already produces dZ proportional to v ---- */
+    /* transitions only; the rate is computed after them so the entering frame
+     * already produces dZ proportional to v */
     switch (ctx->state) {
     case ZOOM_IDLE:
-        if (v > ZOOM_V_HIGH) {
+        if (v > v_high) {
             ctx->enter_ms += dt_ms;
             ctx->out_ms = 0;
-            /* a single-frame spike skips the timer entirely */
-            if (v > (ZOOM_V_HIGH * 3) / 2 ||
-                ctx->enter_ms >= CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE_T_ENTER_IN_MS) {
+            if (v > (v_high * 3) / 2 || ctx->enter_ms >= cfg->t_in) {
                 ctx->state = ZOOM_IN;
                 ctx->enter_ms = 0;
             }
-        } else if (v < ZOOM_V_LOW && moving) {
+        } else if (v < v_low && moving) {
             ctx->out_ms += dt_ms;
             ctx->enter_ms = 0;
-            if (ctx->out_ms >= CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE_T_ENTER_OUT_MS) {
+            if (ctx->out_ms >= cfg->t_out) {
                 ctx->state = ZOOM_OUT;
                 ctx->out_ms = 0;
             }
@@ -170,14 +185,14 @@ static void zoom_step(struct zoom_ctx *ctx, uint32_t v_raw_q16, bool moving, uin
         break;
 
     case ZOOM_IN:
-        if (v < ZOOM_V_HIGH - ZOOM_HYST) {
+        if (v < v_high - hyst) {
             ctx->state = ZOOM_LOCKOUT;
             ctx->lockout_ms = 0;
         }
         break;
 
     case ZOOM_OUT:
-        if (v > ZOOM_V_LOW + ZOOM_HYST || !moving) {
+        if (v > v_low + hyst || !moving) {
             ctx->state = ZOOM_LOCKOUT;
             ctx->lockout_ms = 0;
         }
@@ -185,7 +200,7 @@ static void zoom_step(struct zoom_ctx *ctx, uint32_t v_raw_q16, bool moving, uin
 
     case ZOOM_LOCKOUT:
         ctx->lockout_ms += dt_ms;
-        if (ctx->lockout_ms >= CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE_T_COOL_MS) {
+        if (ctx->lockout_ms >= cfg->t_cool) {
             ctx->state = ZOOM_IDLE;
             ctx->lockout_ms = 0;
             ctx->enter_ms = 0;
@@ -194,16 +209,12 @@ static void zoom_step(struct zoom_ctx *ctx, uint32_t v_raw_q16, bool moving, uin
         break;
     }
 
-    /* ---- rate: instantaneous v, amplified by ZOOM_GAIN ---- */
-    const int64_t zoom_gain = CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE_ZOOM_GAIN_MILLI;
+    const int64_t zoom_gain = cfg->zoom_gain;
 
     if (ctx->state == ZOOM_IN) {
-        int64_t d = ((int64_t)CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE_K_IN_MILLI * zoom_gain *
-                     (v - ZOOM_V_HIGH) * dt_ms) /
+        int64_t d = ((int64_t)cfg->k_in * zoom_gain * (v - v_high) * dt_ms) /
                     (1000LL * 1000000LL);
-        int64_t cap = ((int64_t)CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE_MAX_RATE_IN_MILLI * 65536 *
-                       dt_ms) /
-                      (1000LL * 1000LL);
+        int64_t cap = ((int64_t)cfg->rate_in * 65536 * dt_ms) / (1000LL * 1000LL);
 
         if (d > cap) {
             d = cap;
@@ -213,15 +224,10 @@ static void zoom_step(struct zoom_ctx *ctx, uint32_t v_raw_q16, bool moving, uin
         }
         dz = (int32_t)d;
     } else if (ctx->state == ZOOM_OUT) {
-        uint64_t accel = 1000 +
-                         (uint64_t)CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE_ACCUM_FACTOR_MILLI *
-                             ctx->out_ms / 1000;
-        int64_t d = ((int64_t)CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE_K_OUT_MILLI * zoom_gain *
-                     (ZOOM_V_LOW - v) * dt_ms * (int64_t)accel) /
+        uint64_t accel = 1000 + (uint64_t)cfg->accum * ctx->out_ms / 1000;
+        int64_t d = ((int64_t)cfg->k_out * zoom_gain * (v_low - v) * dt_ms * (int64_t)accel) /
                     (1000LL * 1000LL * 1000000LL);
-        int64_t cap = ((int64_t)CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE_MAX_RATE_OUT_MILLI * 65536 *
-                       dt_ms) /
-                      (1000LL * 1000LL);
+        int64_t cap = ((int64_t)cfg->rate_out * 65536 * dt_ms) / (1000LL * 1000LL);
 
         if (d > cap) {
             d = cap;
