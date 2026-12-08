@@ -333,20 +333,6 @@ static void wa_refresh(struct wa_state *st) {
  *
  * A report below T1 always lands in REST, so slow aiming is never scaled.
  */
-static int32_t zoom_target(const struct wa_config *cfg, uint32_t v_q16) {
-    int32_t target;
-
-    if (cfg->mode == 2 && v_q16 >= cfg->t2_q16) {
-        target = (int32_t)cfg->m2_q16;
-    } else {
-        target = (int32_t)cfg->m1_q16;
-    }
-    if (target < ZOOM_UNIT) {
-        target = ZOOM_UNIT; /* a multiplier below 1 would be a slowdown */
-    }
-    return target;
-}
-
 static void zoom_reset(struct wa_state *st) { st->zoom_factor_q16 = ZOOM_UNIT; }
 
 static int32_t zoom_update(struct wa_state *st, const struct wa_config *cfg, uint32_t v_q16,
@@ -424,7 +410,7 @@ static int wa_handle(const struct device *dev, struct input_event *event, uint32
 
     wa_refresh(st);
 
-    if (st->cfg.mode == 0) {
+    if (!st->cfg.enabled) {
         return ZMK_INPUT_PROC_CONTINUE;
     }
 
@@ -864,7 +850,7 @@ static void wa_tel_thread(void *a, void *b, void *c) {
     }
     while (1) {
         k_msleep(25);
-        if (g_cfg.mode == 0) {
+        if (!g_cfg.enabled) {
             continue;
         }
         k_mutex_lock(&wa_tx_mutex, K_FOREVER);
