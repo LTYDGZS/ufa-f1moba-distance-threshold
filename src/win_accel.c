@@ -140,6 +140,14 @@ static bool wa_valid(const struct wa_config *cfg) {
     if (cfg->zoom_enabled > 1) {
         return false;
     }
+    for (int i = 0; i < 5; i++) {
+        if (cfg->zoom_y[i] < 1) {
+            return false;
+        }
+        if (i > 0 && cfg->zoom_x[i] <= cfg->zoom_x[i - 1]) {
+            return false;
+        }
+    }
     return true;
 }
 
