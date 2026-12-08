@@ -50,13 +50,15 @@
 #include <zmk/endpoints.h>
 #include <zmk/hid.h>
 
+#include "ufa_bz.h"
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
-#define WA_MAGIC 0x57414349u /* "WACI" */
-#define WA_VERSION 18
+#define WA_MAGIC 0x5741434Au /* "WACJ" */
+#define WA_VERSION 19
 #define WA_MAX_LINE 240
 #define WA_POINTS 5
 #define WA_MAX_LEVELS 4
@@ -77,6 +79,17 @@ struct wa_config {
     uint32_t mult_q16[WA_MAX_LEVELS];
     uint32_t curve_x[WA_POINTS];
     uint32_t curve_gain_q16[WA_POINTS];
+    uint32_t bz_enabled;
+    uint32_t bz_v_low;
+    uint32_t bz_v_high;
+    uint32_t bz_k_up;
+    uint32_t bz_k_down;
+    uint32_t bz_k_down_max;
+    uint32_t bz_t_hold;
+    uint32_t bz_z_min;
+    uint32_t bz_z_max;
+    uint32_t bz_up_rate;
+    uint32_t bz_out_cap;
     uint32_t crc;
 };
 
@@ -154,6 +167,15 @@ static bool wa_validate_fields(const struct wa_config *cfg) {
             return false;
         }
     }
+    if (cfg->bz_z_min < 1 || cfg->bz_z_max > 100000 || cfg->bz_z_min >= cfg->bz_z_max) {
+        return false;
+    }
+    if (cfg->bz_v_low >= cfg->bz_v_high) {
+        return false;
+    }
+    if (cfg->bz_t_hold == 0 || cfg->bz_t_hold > 5000) {
+        return false;
+    }
     for (int i = 0; i < WA_POINTS; i++) {
         if (!wa_gain_valid(cfg->curve_gain_q16[i])) {
             return false;
@@ -200,7 +222,38 @@ static void wa_defaults(struct wa_config *cfg) {
     cfg->curve_gain_q16[3] = 4 * 65536;
     cfg->curve_x[4] = 40;
     cfg->curve_gain_q16[4] = 4 * 65536;
+    cfg->bz_enabled = 1;
+    cfg->bz_v_low = 3000;
+    cfg->bz_v_high = 15000;
+    cfg->bz_k_up = 500;
+    cfg->bz_k_down = 2500;
+    cfg->bz_k_down_max = 8000;
+    cfg->bz_t_hold = 150;
+    cfg->bz_z_min = 250;
+    cfg->bz_z_max = 4000;
+    cfg->bz_up_rate = 3000;
+    cfg->bz_out_cap = 127;
     wa_finish_config(cfg);
+}
+
+volatile struct ufa_bz_params ufa_bz_cfg = {
+    .enabled = 1, .v_low = 3000, .v_high = 15000, .k_up = 500, .k_down = 2500,
+    .k_down_max = 8000, .t_hold = 150, .z_min = 250, .z_max = 4000,
+    .up_rate = 3000, .out_cap = 127,
+};
+
+static void wa_publish_bz(const struct wa_config *cfg) {
+    ufa_bz_cfg.enabled = cfg->bz_enabled;
+    ufa_bz_cfg.v_low = cfg->bz_v_low;
+    ufa_bz_cfg.v_high = cfg->bz_v_high;
+    ufa_bz_cfg.k_up = cfg->bz_k_up;
+    ufa_bz_cfg.k_down = cfg->bz_k_down;
+    ufa_bz_cfg.k_down_max = cfg->bz_k_down_max;
+    ufa_bz_cfg.t_hold = cfg->bz_t_hold;
+    ufa_bz_cfg.z_min = cfg->bz_z_min;
+    ufa_bz_cfg.z_max = cfg->bz_z_max;
+    ufa_bz_cfg.up_rate = cfg->bz_up_rate;
+    ufa_bz_cfg.out_cap = cfg->bz_out_cap;
 }
 
 static void wa_publish(const struct wa_config *cfg) {
@@ -208,6 +261,7 @@ static void wa_publish(const struct wa_config *cfg) {
     barrier_dmem_fence_full();
     memcpy(&g_cfg, cfg, sizeof(g_cfg));
     barrier_dmem_fence_full();
+    wa_publish_bz(cfg);
     g_cfg_seq++;
 }
 
@@ -534,6 +588,11 @@ static int wa_handle_event(const struct device *dev, struct input_event *event, 
 
     gain_q16 = (gain_q16 * xp_q16) >> 16;
 
+#if IS_ENABLED(CONFIG_ZMK_INPUT_PROCESSOR_BALLISTIC_Z)
+    /* The ballistic scale is global: both axes use the same Z. */
+    gain_q16 = (gain_q16 * (int64_t)ballistic_z_value()) / 1000;
+#endif
+
     if (magnitude > 0) {
         int64_t limit_q16 = ((int64_t)32767 << 16) / magnitude;
 
@@ -547,6 +606,15 @@ static int wa_handle_event(const struct device *dev, struct input_event *event, 
 
     int32_t out_x = wa_scale_value(dx, gain_q16, &st->rem_x);
     int32_t out_y = wa_scale_value(dy, gain_q16, &st->rem_y);
+
+    /* Game-mode safety: a single report may not teleport the pointer out of a
+     * clipped game window, which is what makes the desktop cursor reappear. */
+    int32_t cap = (int32_t)ufa_bz_cfg.out_cap;
+
+    if (cap > 0) {
+        out_x = CLAMP(out_x, -cap, cap);
+        out_y = CLAMP(out_y, -cap, cap);
+    }
 
     if (out_x != 0 || out_y != 0) {
         zmk_hid_mouse_movement_set((int16_t)out_x, (int16_t)out_y);
@@ -818,9 +886,72 @@ static void wa_process_line(char *line) {
     if (!strcmp(line, "PING")) {
         wa_puts("PONG\r\n");
     } else if (!strcmp(line, "INFO")) {
-        wa_puts("UFA-WINACCEL 18 5 2000000000\r\n");
+        wa_puts("UFA-WINACCEL 19 5 2000000000\r\n");
     } else if (!strcmp(line, "GET")) {
         wa_print_config();
+    } else if (!strcmp(line, "GETZ")) {
+        struct wa_config cfg;
+
+        if (!wa_snapshot(&cfg)) {
+            wa_puts("ERR busy\r\n");
+        } else {
+            wa_puts("BZ ");
+            wa_put_int(cfg.bz_enabled);
+            wa_puts(" ");
+            wa_put_int(cfg.bz_v_low);
+            wa_puts(" ");
+            wa_put_int(cfg.bz_v_high);
+            wa_puts(" ");
+            wa_put_int(cfg.bz_k_up);
+            wa_puts(" ");
+            wa_put_int(cfg.bz_k_down);
+            wa_puts(" ");
+            wa_put_int(cfg.bz_k_down_max);
+            wa_puts(" ");
+            wa_put_int(cfg.bz_t_hold);
+            wa_puts(" ");
+            wa_put_int(cfg.bz_z_min);
+            wa_puts(" ");
+            wa_put_int(cfg.bz_z_max);
+            wa_puts(" ");
+            wa_put_int(cfg.bz_up_rate);
+            wa_puts(" ");
+            wa_put_int(cfg.bz_out_cap);
+            wa_puts("\r\n");
+        }
+    } else if (!strncmp(line, "ZC ", 3)) {
+        struct wa_config cfg;
+        const char *p = line + 2;
+        int64_t v[11];
+
+        if (!wa_snapshot(&cfg)) {
+            wa_puts("ERR busy\r\n");
+            return;
+        }
+        bool ok = true;
+
+        for (int i = 0; i < 11; i++) {
+            if (!wa_parse_int(&p, &v[i])) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) {
+            wa_puts("ERR range\r\n");
+        } else {
+            cfg.bz_enabled = (uint32_t)v[0];
+            cfg.bz_v_low = (uint32_t)v[1];
+            cfg.bz_v_high = (uint32_t)v[2];
+            cfg.bz_k_up = (uint32_t)v[3];
+            cfg.bz_k_down = (uint32_t)v[4];
+            cfg.bz_k_down_max = (uint32_t)v[5];
+            cfg.bz_t_hold = (uint32_t)v[6];
+            cfg.bz_z_min = (uint32_t)v[7];
+            cfg.bz_z_max = (uint32_t)v[8];
+            cfg.bz_up_rate = (uint32_t)v[9];
+            cfg.bz_out_cap = (uint32_t)v[10];
+            wa_commit(&cfg);
+        }
     } else if (!strcmp(line, "SAVE")) {
         struct wa_config cfg;
 
@@ -883,7 +1014,7 @@ static void wa_cmd_thread(void *unused1, void *unused2, void *unused3) {
     while (!device_is_ready(wa_uart)) {
         k_msleep(100);
     }
-    wa_puts("UFA-WINACCEL 18 ready\r\n");
+    wa_puts("UFA-WINACCEL 19 ready\r\n");
 
     while (1) {
         uint8_t ch;

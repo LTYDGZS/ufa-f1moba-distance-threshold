@@ -33,6 +33,8 @@
 
 #include <drivers/input_processor.h>
 
+#include "ufa_bz.h"
+
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -107,14 +109,21 @@ static void bz_update(struct bz_state *st, int32_t dx, int32_t dy) {
     /* v in 0.001 counts/ms */
     uint32_t v_milli = (uint32_t)(((uint64_t)mag * BZ_SCALE_MILLI) / dt_ms);
     uint32_t z = st->z_milli;
-    const uint32_t v_low = CONFIG_ZMK_INPUT_PROCESSOR_BALLISTIC_Z_V_LOW_MILLI;
-    const uint32_t v_high = CONFIG_ZMK_INPUT_PROCESSOR_BALLISTIC_Z_V_HIGH_MILLI;
+    const struct ufa_bz_params *cfg = (const struct ufa_bz_params *)&ufa_bz_cfg;
+
+    if (!cfg->enabled) {
+        st->z_milli = BZ_SCALE_MILLI;
+        bz_published_z = BZ_SCALE_MILLI;
+        bz_published_v = v_milli;
+        return;
+    }
+
+    const uint32_t v_low = cfg->v_low;
+    const uint32_t v_high = cfg->v_high;
 
     if (v_milli > v_high) {
-        uint64_t rise = (uint64_t)CONFIG_ZMK_INPUT_PROCESSOR_BALLISTIC_Z_K_UP_MILLI *
-                        (v_milli - v_high) * dt_ms / 1000000ULL;
-        uint64_t cap = (uint64_t)CONFIG_ZMK_INPUT_PROCESSOR_BALLISTIC_Z_UP_RATE_MAX_MILLI *
-                       dt_ms / 1000ULL;
+        uint64_t rise = (uint64_t)cfg->k_up * (v_milli - v_high) * dt_ms / 1000000ULL;
+        uint64_t cap = (uint64_t)cfg->up_rate * dt_ms / 1000ULL;
 
         if (rise > cap) {
             rise = cap;
@@ -122,31 +131,28 @@ static void bz_update(struct bz_state *st, int32_t dx, int32_t dy) {
         if (rise == 0 && v_milli > v_high) {
             rise = 1;
         }
-        z = (uint32_t)MIN((uint64_t)z + rise,
-                          (uint64_t)CONFIG_ZMK_INPUT_PROCESSOR_BALLISTIC_Z_Z_MAX_MILLI);
+        z = (uint32_t)MIN((uint64_t)z + rise, (uint64_t)cfg->z_max);
         st->slow_ms = 0;
     } else if (v_milli < v_low) {
-        st->slow_ms += dt_ms;
 #if IS_ENABLED(CONFIG_ZMK_INPUT_PROCESSOR_BALLISTIC_Z_SHRINK_ENABLE)
-        const uint32_t hold = CONFIG_ZMK_INPUT_PROCESSOR_BALLISTIC_Z_T_HOLD_MS;
+        st->slow_ms += dt_ms;
+        const uint32_t hold = cfg->t_hold;
 
         if (st->slow_ms >= hold) {
             uint32_t over = st->slow_ms - hold;
-            uint64_t k_eff = CONFIG_ZMK_INPUT_PROCESSOR_BALLISTIC_Z_K_DOWN_MILLI;
+            uint64_t k_eff = cfg->k_down;
 
             /* K_DOWN grows linearly with how long the slow motion has lasted */
             k_eff += k_eff * over / MAX(hold, 1U);
-            k_eff = MIN(k_eff,
-                        (uint64_t)CONFIG_ZMK_INPUT_PROCESSOR_BALLISTIC_Z_K_DOWN_MAX_MILLI);
+            k_eff = MIN(k_eff, (uint64_t)cfg->k_down_max);
 
             uint64_t fall = k_eff * (v_low - v_milli) * dt_ms / 1000000ULL;
 
             if (fall == 0) {
                 fall = 1;
             }
-            z = (fall >= z) ? (uint32_t)CONFIG_ZMK_INPUT_PROCESSOR_BALLISTIC_Z_Z_MIN_MILLI
-                            : (uint32_t)MAX((uint64_t)z - fall,
-                                            (uint64_t)CONFIG_ZMK_INPUT_PROCESSOR_BALLISTIC_Z_Z_MIN_MILLI);
+            z = (fall >= z) ? (uint32_t)cfg->z_min
+                            : (uint32_t)MAX((uint64_t)z - fall, (uint64_t)cfg->z_min);
         }
 #endif
     } else {
