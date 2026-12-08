@@ -292,6 +292,14 @@ static int64_t wa_curve_gain(const struct wa_config *cfg, uint32_t speed) {
     out += (((span * m0) >> 16) * h10) >> 16;
     out += (((span * m1) >> 16) * h11) >> 16;
 
+    /* Segment-wise clamp: a plain Hermite ripples on flat stretches, and a
+     * gain curve that dips between two equal points is just wrong. */
+    if (out < MIN(y0, y1)) {
+        out = MIN(y0, y1);
+    }
+    if (out > MAX(y0, y1)) {
+        out = MAX(y0, y1);
+    }
     if (out < 1) {
         out = 1;
     }
