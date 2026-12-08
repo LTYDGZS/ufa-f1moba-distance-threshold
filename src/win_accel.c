@@ -63,6 +63,7 @@
 #define WA_VERSION 21
 #define WA_MAX_LINE 160
 #define WA_MAX_VALUE 2000000000
+#define ZOOM_UNIT (1 << 16) /* zoom factor 1.0 */
 
 struct wa_config {
     uint32_t magic;
@@ -80,7 +81,7 @@ struct wa_config {
 struct wa_state {
     uint32_t cfg_gen;
     uint64_t last_us;
-    int32_t scale_q16;
+    int32_t zoom_factor_q16; /* the state machine variable, 1.0 = 65536 */
     int32_t rem_x;
     int32_t rem_y;
     bool have_x;
@@ -95,7 +96,7 @@ static volatile uint32_t g_cfg_seq;
 static struct wa_state wa_states[CONFIG_ZMK_INPUT_PROCESSOR_WIN_ACCEL_MAX_LISTENERS];
 
 static volatile uint32_t g_tel_v;
-static volatile uint32_t g_tel_scale = 65536;
+static volatile uint32_t g_zoom_factor_q16 = 1 << 16;
 
 K_MUTEX_DEFINE(wa_tx_mutex);
 
@@ -252,9 +253,66 @@ static void wa_refresh(struct wa_state *st) {
     }
     st->cfg = cfg;
     st->cfg_gen = seq;
-    st->scale_q16 = 65536;
+    st->zoom_factor_q16 = ZOOM_UNIT;
     st->rem_x = 0;
     st->rem_y = 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* zoom-factor state machine                                                 */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * States are implicit in zoom_factor_q16:
+ *
+ *   REST       zoom_factor = 1.0, v below T1: strict 1:1
+ *   CLIMB      v >= T1, zoom_factor < target: move a fraction of the gap
+ *   HOLD       v >= T1, zoom_factor == target: stay exactly on target
+ *   SETTLE     v >= T1, zoom_factor > target: snap down to target
+ *
+ * A report below T1 always lands in REST, so slow aiming is never scaled.
+ */
+static int32_t zoom_target(const struct wa_config *cfg, uint32_t v_q16) {
+    int32_t target;
+
+    if (cfg->mode == 2 && v_q16 >= cfg->t2_q16) {
+        target = (int32_t)cfg->m2_q16;
+    } else {
+        target = (int32_t)cfg->m1_q16;
+    }
+    if (target < ZOOM_UNIT) {
+        target = ZOOM_UNIT; /* a multiplier below 1 would be a slowdown */
+    }
+    return target;
+}
+
+static void zoom_reset(struct wa_state *st) { st->zoom_factor_q16 = ZOOM_UNIT; }
+
+static int32_t zoom_update(struct wa_state *st, const struct wa_config *cfg, uint32_t v_q16,
+                           uint32_t dt_ms) {
+    if (v_q16 < cfg->t1_q16) {
+        zoom_reset(st);
+        return st->zoom_factor_q16;
+    }
+
+    int32_t target = zoom_target(cfg, v_q16);
+    int32_t zf = st->zoom_factor_q16;
+
+    if (zf < target) {
+        /* CLIMB: mouseaccel is the fraction of the remaining gap per ms */
+        int64_t step = ((int64_t)cfg->accel_q16 * (target - zf) * dt_ms) >> 16;
+
+        if (step <= 0) {
+            step = 1;
+        }
+        zf = (int32_t)MIN((int64_t)zf + step, (int64_t)target);
+    } else if (zf > target) {
+        /* SETTLE: never overshoot, snap to the target */
+        zf = target;
+    }
+
+    st->zoom_factor_q16 = zf;
+    return zf;
 }
 
 static int wa_handle(const struct device *dev, struct input_event *event, uint32_t param1,
@@ -321,36 +379,13 @@ static int wa_handle(const struct device *dev, struct input_event *event, uint32
         dt_ms = 1;
     }
 
-    int32_t s = st->scale_q16;
+    int32_t zoom_factor = zoom_update(st, &st->cfg, (uint32_t)v_q16, dt_ms);
 
-    if (v_q16 < st->cfg.t1_q16) {
-        /* strict 1:1 below the first threshold */
-        s = 65536;
-    } else {
-        int32_t target = (st->cfg.mode == 2 && v_q16 >= (int32_t)st->cfg.t2_q16)
-                             ? (int32_t)st->cfg.m2_q16
-                             : (int32_t)st->cfg.m1_q16;
-        if (target < 65536) {
-            target = 65536;
-        }
-        if (s < target) {
-            /* mouseaccel: fraction of the remaining gap per millisecond */
-            int64_t step = (int64_t)st->cfg.accel_q16 * (target - s) * dt_ms >> 16;
-            if (step <= 0) {
-                step = 1;
-            }
-            s = (int32_t)MIN((int64_t)s + step, (int64_t)target);
-        } else if (s > target) {
-            s = target;
-        }
-    }
-
-    st->scale_q16 = s;
     g_tel_v = (uint32_t)(v_q16 >> 16);
-    g_tel_scale = (uint32_t)s;
+    g_zoom_factor_q16 = (uint32_t)zoom_factor;
 
-    int32_t out_x = wa_scale(dx, s, &st->rem_x);
-    int32_t out_y = wa_scale(dy, s, &st->rem_y);
+    int32_t out_x = wa_scale(dx, zoom_factor, &st->rem_x);
+    int32_t out_y = wa_scale(dy, zoom_factor, &st->rem_y);
 
     if (out_x != 0 || out_y != 0) {
         zmk_hid_mouse_movement_set((int16_t)out_x, (int16_t)out_y);
@@ -663,7 +698,7 @@ static void wa_tel_thread(void *a, void *b, void *c) {
         wa_puts("TEL ");
         wa_put_int(g_tel_v);
         wa_puts(" ");
-        wa_put_q16(g_tel_scale);
+        wa_put_q16(g_zoom_factor_q16);
         wa_puts("\r\n");
         k_mutex_unlock(&wa_tx_mutex);
     }
