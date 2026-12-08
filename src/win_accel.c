@@ -1,30 +1,30 @@
 /*
- * UFA mouse acceleration - per-axis DoMouseAccel thresholds, custom gains,
- * per-axis output scaling
+ * UFA mouse acceleration - five-point spline gain, one multiplier for both axes
  *
  * SPDX-License-Identifier: MIT
  *
- * Strict per-axis, per-event.  Every X or Y report is handled on its own:
+ * The gain is a function of the vector length of one report:
  *
- *     gain(d) = 1
- *     if (|d| > T1) {
- *         gain = M1;
- *         if (|d| > T2 && mousespeed == 2)
- *             gain = M2;
- *     }
- *     out = clamp(d * gain)
+ *     mag  = sqrt(dx*dx + dy*dy)
+ *     gain = spline(mag)          // 5 control points, cubic Hermite
+ *     out  = clamp(dx*gain), clamp(dy*gain)
  *
- * No hold time, no transition: the multiplier is re-decided on every report.
- * No artificial caps: M1/M2 may be any positive value; only the Q16.16
- * representation itself limits a multiplier to 65535x.
+ * Both axes get the SAME gain, so any direction (including diagonals and
+ * circles) is scaled uniformly and the direction is preserved.
  *
- * Windows "enhance pointer precision" MUST be off (MouseSpeed = 0).
+ * The five points are plain (speed, gain) pairs; the config tool builds their
+ * default shape from the threshold anchors (T1/M1, T2/M2) and lets the user
+ * drag them.  Firmware only ever sees the curve.
+ *
+ * Per-axis compensation is kept: symmetric rounding plus a signed sub-count
+ * carry, and the gain is capped so |delta*gain| never leaves the HID int16
+ * range (no silent lost steps at saturation).
  *
  * USB CDC protocol (115200 8N1, one command per line):
  *   PING
  *   INFO
  *   GET
- *   CONF <mousespeed> <t1> <t2> <m1> <m2> <idle_ms> <min_move>
+ *   CONF <mode> <idle_ms> <x0> <g0> <x1> <g1> <x2> <g2> <x3> <g3> <x4> <g4>
  *   SAVE
  *   RESET
  *   BOOT
@@ -47,34 +47,30 @@
 #endif
 
 #include <drivers/input_processor.h>
+#include <zmk/endpoints.h>
+#include <zmk/hid.h>
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
-#define WA_MAGIC 0x57414343u /* "WACC" */
-#define WA_VERSION 12
-#define WA_MAX_LINE 128
-#define WA_MAX_THRESHOLD 2000000000u
-
-/* Q16.16 multiplier ceiling: 65535x.  This is the numeric format limit, not a
- * policy cap - values below it are accepted verbatim. */
+#define WA_MAGIC 0x57414344u /* "WACD" */
+#define WA_VERSION 13
+#define WA_MAX_LINE 200
+#define WA_POINTS 5
 #define WA_MAX_MULT_Q16 ((int64_t)65535 << 16)
-#define WA_MIN_MULT_Q16 1 /* 1/65536x */
+#define WA_MAX_SPEED 2000000000u
 
 struct wa_config {
     uint32_t magic;
     uint16_t version;
-    uint8_t mousespeed; /* 0 off, 1 T1 only, 2 T1 + T2 */
+    uint8_t mode; /* 0 off, 1 on */
     uint8_t reserved;
-    uint32_t threshold1;
-    uint32_t threshold2;
-    uint32_t mult1_q16;
-    uint32_t mult2_q16;
     uint16_t idle_ms;
-    uint16_t min_move;
     uint16_t reserved2;
+    uint32_t curve_x[WA_POINTS];
+    uint32_t curve_gain_q16[WA_POINTS];
     uint32_t crc;
 };
 
@@ -82,10 +78,11 @@ struct wa_state {
     uint32_t cfg_gen;
     int32_t rem_x;
     int32_t rem_y;
-    int64_t stroke_x_q16;
-    int64_t stroke_y_q16;
-    uint64_t last_x_us;
-    uint64_t last_y_us;
+    uint64_t last_move_us;
+    bool have_x;
+    bool have_y;
+    int32_t pending_dx;
+    int32_t pending_dy;
     struct wa_config cfg;
 };
 
@@ -109,19 +106,25 @@ static void wa_finish_config(struct wa_config *cfg) {
     cfg->crc = wa_calc_crc(cfg);
 }
 
-static bool wa_mult_valid(uint32_t q16) {
-    return q16 >= WA_MIN_MULT_Q16 && (int64_t)q16 <= WA_MAX_MULT_Q16;
-}
+static bool wa_gain_valid(uint32_t gain_q16) { return gain_q16 >= 1 && (int64_t)gain_q16 <= WA_MAX_MULT_Q16; }
 
 static bool wa_validate_fields(const struct wa_config *cfg) {
-    if (cfg->mousespeed > 2) {
+    if (cfg->mode > 1) {
         return false;
     }
-    if (cfg->threshold1 > WA_MAX_THRESHOLD || cfg->threshold2 > WA_MAX_THRESHOLD) {
+    if (cfg->idle_ms > 1000) {
         return false;
     }
-    if (!wa_mult_valid(cfg->mult1_q16) || !wa_mult_valid(cfg->mult2_q16)) {
-        return false;
+    for (int i = 0; i < WA_POINTS; i++) {
+        if (!wa_gain_valid(cfg->curve_gain_q16[i])) {
+            return false;
+        }
+        if (cfg->curve_x[i] > WA_MAX_SPEED) {
+            return false;
+        }
+        if (i > 0 && cfg->curve_x[i] <= cfg->curve_x[i - 1]) {
+            return false;
+        }
     }
     return true;
 }
@@ -138,13 +141,19 @@ static bool wa_validate_stored(const struct wa_config *cfg) {
 
 static void wa_defaults(struct wa_config *cfg) {
     memset(cfg, 0, sizeof(*cfg));
-    cfg->mousespeed = 2;
-    cfg->threshold1 = 6;
-    cfg->threshold2 = 10;
-    cfg->mult1_q16 = 2 << 16;
-    cfg->mult2_q16 = 4 << 16;
+    cfg->mode = 1;
     cfg->idle_ms = 80;
-    cfg->min_move = 1;
+    /* (0,1.0) (6,2.0) (10,4.0) (20,4.0) (40,4.0) */
+    cfg->curve_x[0] = 0;
+    cfg->curve_gain_q16[0] = 65536;
+    cfg->curve_x[1] = 6;
+    cfg->curve_gain_q16[1] = 2 * 65536;
+    cfg->curve_x[2] = 10;
+    cfg->curve_gain_q16[2] = 4 * 65536;
+    cfg->curve_x[3] = 20;
+    cfg->curve_gain_q16[3] = 4 * 65536;
+    cfg->curve_x[4] = 40;
+    cfg->curve_gain_q16[4] = 4 * 65536;
     wa_finish_config(cfg);
 }
 
@@ -201,20 +210,100 @@ static int wa_settings_load_cb(const char *name, size_t len, settings_read_cb re
 SETTINGS_STATIC_HANDLER_DEFINE(wa_cfg, "wa", NULL, wa_settings_load_cb, NULL, NULL);
 
 /* ------------------------------------------------------------------------- */
-/* Mathematics                                                               */
+/* Curve                                                                     */
 /* ------------------------------------------------------------------------- */
 
-/*
- * Scaling with phase/step compensation.
- *
- *  - Round half away from zero, so +d and -d with the same gain produce
- *    mirrored output instead of the floor() bias negative movement used to get.
- *  - Keep the fractional part as a signed carry.  It survives direction
- *    changes, so repeated back-and-forth strokes add up exactly instead of
- *    dropping up to one count per reversal.
- *  - The carry is bounded to +/-0.5 count; it cannot wind up into a jump.
- */
 static uint64_t wa_now_us(void) { return k_ticks_to_us_floor64(k_uptime_ticks()); }
+
+static uint32_t wa_isqrt64(uint64_t value) {
+    uint64_t root = 0;
+    uint64_t bit = 1ULL << 62;
+
+    while (bit > value) {
+        bit >>= 2;
+    }
+    while (bit != 0) {
+        if (value >= root + bit) {
+            value -= root + bit;
+            root = (root >> 1) + bit;
+        } else {
+            root >>= 1;
+        }
+        bit >>= 2;
+    }
+    return (uint32_t)root;
+}
+
+/* Catmull-Rom style tangent, Q16 gain per count. */
+static int64_t wa_curve_tangent(const struct wa_config *cfg, int i) {
+    int64_t dy;
+    int64_t dx;
+
+    if (i <= 0) {
+        dy = (int64_t)cfg->curve_gain_q16[1] - (int64_t)cfg->curve_gain_q16[0];
+        dx = (int64_t)cfg->curve_x[1] - (int64_t)cfg->curve_x[0];
+    } else if (i >= WA_POINTS - 1) {
+        dy = (int64_t)cfg->curve_gain_q16[WA_POINTS - 1] -
+             (int64_t)cfg->curve_gain_q16[WA_POINTS - 2];
+        dx = (int64_t)cfg->curve_x[WA_POINTS - 1] - (int64_t)cfg->curve_x[WA_POINTS - 2];
+    } else {
+        dy = (int64_t)cfg->curve_gain_q16[i + 1] - (int64_t)cfg->curve_gain_q16[i - 1];
+        dx = (int64_t)cfg->curve_x[i + 1] - (int64_t)cfg->curve_x[i - 1];
+    }
+
+    if (dx <= 0) {
+        return 0;
+    }
+    return (dy << 16) / dx;
+}
+
+/* Cubic Hermite through the five points; flat outside the first/last point. */
+static int64_t wa_curve_gain(const struct wa_config *cfg, uint32_t speed) {
+    if (speed <= cfg->curve_x[0]) {
+        return cfg->curve_gain_q16[0];
+    }
+    if (speed >= cfg->curve_x[WA_POINTS - 1]) {
+        return cfg->curve_gain_q16[WA_POINTS - 1];
+    }
+
+    int i = 0;
+
+    while (i < WA_POINTS - 2 && speed >= cfg->curve_x[i + 1]) {
+        i++;
+    }
+
+    int64_t x0 = cfg->curve_x[i];
+    int64_t x1 = cfg->curve_x[i + 1];
+    int64_t y0 = cfg->curve_gain_q16[i];
+    int64_t y1 = cfg->curve_gain_q16[i + 1];
+    int64_t span = x1 - x0;
+    int64_t t = ((int64_t)(speed - x0) << 16) / span; /* Q16 inside the segment */
+    int64_t t2 = (t * t) >> 16;
+    int64_t t3 = (t2 * t) >> 16;
+    int64_t h00 = (2 * t3) - (3 * t2) + 65536;
+    int64_t h10 = t3 - (2 * t2) + t;
+    int64_t h01 = (-2 * t3) + (3 * t2);
+    int64_t h11 = t3 - t2;
+    int64_t m0 = wa_curve_tangent(cfg, i);
+    int64_t m1 = wa_curve_tangent(cfg, i + 1);
+    int64_t out = (y0 * h00) >> 16;
+
+    out += (y1 * h01) >> 16;
+    out += (((span * m0) >> 16) * h10) >> 16;
+    out += (((span * m1) >> 16) * h11) >> 16;
+
+    if (out < 1) {
+        out = 1;
+    }
+    if (out > WA_MAX_MULT_Q16) {
+        out = WA_MAX_MULT_Q16;
+    }
+    return out;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Scaling with compensation                                                 */
+/* ------------------------------------------------------------------------- */
 
 static int32_t wa_scale_value(int32_t value, int64_t gain_q16, int32_t *carry) {
     int64_t scaled = (int64_t)value * gain_q16 + *carry;
@@ -245,68 +334,6 @@ static int32_t wa_scale_value(int32_t value, int64_t gain_q16, int32_t *carry) {
 }
 
 /* ------------------------------------------------------------------------- */
-/* Acceleration core                                                         */
-/* ------------------------------------------------------------------------- */
-
-static int32_t wa_apply_axis(struct wa_state *st, int32_t delta, int32_t *remainder, bool is_x,
-                             uint64_t now_us) {
-    const struct wa_config *cfg = &st->cfg;
-    int32_t magnitude = delta < 0 ? -delta : delta;
-    int64_t gain_q16;
-    int64_t *stroke_gain = is_x ? &st->stroke_x_q16 : &st->stroke_y_q16;
-    uint64_t *last_move = is_x ? &st->last_x_us : &st->last_y_us;
-
-    if (magnitude < cfg->min_move) {
-        return delta;
-    }
-
-    /* A pause ends the stroke: the next movement starts again at 1:1. */
-    if (now_us - *last_move > (uint64_t)cfg->idle_ms * 1000ULL) {
-        *stroke_gain = 65536;
-    }
-    *last_move = now_us;
-
-    /* Candidate gain from this report's |delta| (the threshold rule itself). */
-    gain_q16 = 65536;
-    if (cfg->threshold1 > 0 && (uint32_t)magnitude > cfg->threshold1) {
-        gain_q16 = (cfg->mousespeed == 2 && cfg->threshold2 > 0 &&
-                    (uint32_t)magnitude > cfg->threshold2)
-                       ? (int64_t)cfg->mult2_q16
-                       : (int64_t)cfg->mult1_q16;
-    }
-
-    /*
-     * Stroke-level multiplier: within one continuous movement (direction
-     * reversals included) the gain may only ratchet up, so a jiggle forward
-     * and back is multiplied by the same value and cancels out instead of
-     * drifting.  It is reset to 1:1 only when the axis pauses for idle_ms.
-     */
-    if (gain_q16 > *stroke_gain) {
-        *stroke_gain = gain_q16;
-    }
-    gain_q16 = *stroke_gain;
-
-    if (gain_q16 > WA_MAX_MULT_Q16) {
-        gain_q16 = WA_MAX_MULT_Q16;
-    }
-    if (gain_q16 < 1) {
-        gain_q16 = 1;
-    }
-
-    /* Saturation compensation: keep |delta * gain| inside the HID int16 range
-     * by capping the gain instead of clamping the output. */
-    if (magnitude > 0) {
-        int64_t limit_q16 = ((int64_t)32767 << 16) / magnitude;
-
-        if (gain_q16 > limit_q16) {
-            gain_q16 = limit_q16;
-        }
-    }
-
-    return wa_scale_value(delta, gain_q16, remainder);
-}
-
-/* ------------------------------------------------------------------------- */
 /* Input processor                                                           */
 /* ------------------------------------------------------------------------- */
 
@@ -333,10 +360,6 @@ static void wa_refresh_config(struct wa_state *st) {
     st->cfg_gen = seq;
     st->rem_x = 0;
     st->rem_y = 0;
-    st->stroke_x_q16 = 65536;
-    st->stroke_y_q16 = 65536;
-    st->last_x_us = 0;
-    st->last_y_us = 0;
 }
 
 static int wa_handle_event(const struct device *dev, struct input_event *event, uint32_t param1,
@@ -356,21 +379,60 @@ static int wa_handle_event(const struct device *dev, struct input_event *event, 
 
     wa_refresh_config(st);
 
-    if (st->cfg.mousespeed == 0) {
+    if (st->cfg.mode == 0) {
+        st->have_x = false;
+        st->have_y = false;
         return ZMK_INPUT_PROC_CONTINUE;
     }
 
-    uint64_t now_us = wa_now_us();
-
     if (event->code == INPUT_REL_X) {
-        event->value = wa_apply_axis(st, CLAMP(event->value, -32767, 32767), &st->rem_x, true,
-                                     now_us);
+        st->pending_dx = CLAMP(event->value, -32767, 32767);
+        st->have_x = true;
     } else {
-        event->value = wa_apply_axis(st, CLAMP(event->value, -32767, 32767), &st->rem_y, false,
-                                     now_us);
+        st->pending_dy = CLAMP(event->value, -32767, 32767);
+        st->have_y = true;
+    }
+    event->value = 0;
+
+    if (!event->sync) {
+        return ZMK_INPUT_PROC_CONTINUE;
     }
 
-    return ZMK_INPUT_PROC_CONTINUE;
+    int32_t dx = st->have_x ? st->pending_dx : 0;
+    int32_t dy = st->have_y ? st->pending_dy : 0;
+
+    st->have_x = false;
+    st->have_y = false;
+
+    uint64_t now = wa_now_us();
+
+    if (now - st->last_move_us > (uint64_t)st->cfg.idle_ms * 1000ULL) {
+        st->rem_x = 0;
+        st->rem_y = 0;
+    }
+    st->last_move_us = now;
+
+    uint32_t magnitude = wa_isqrt64((int64_t)dx * dx + (int64_t)dy * dy);
+    int64_t gain_q16 = wa_curve_gain(&st->cfg, magnitude);
+
+    if (magnitude > 0) {
+        int64_t limit_q16 = ((int64_t)32767 << 16) / magnitude;
+
+        if (gain_q16 > limit_q16) {
+            gain_q16 = limit_q16;
+        }
+    }
+
+    int32_t out_x = wa_scale_value(dx, gain_q16, &st->rem_x);
+    int32_t out_y = wa_scale_value(dy, gain_q16, &st->rem_y);
+
+    if (out_x != 0 || out_y != 0) {
+        zmk_hid_mouse_movement_set((int16_t)out_x, (int16_t)out_y);
+        zmk_endpoint_send_mouse_report();
+        zmk_hid_mouse_movement_set(0, 0);
+    }
+
+    return ZMK_INPUT_PROC_STOP;
 }
 
 static const struct zmk_input_processor_driver_api wa_driver_api = {
@@ -453,19 +515,16 @@ static void wa_print_config(void) {
     wa_puts("CFG ");
     wa_put_int(WA_VERSION);
     wa_puts(" ");
-    wa_put_int(cfg.mousespeed);
-    wa_puts(" ");
-    wa_put_int(cfg.threshold1);
-    wa_puts(" ");
-    wa_put_int(cfg.threshold2);
-    wa_puts(" ");
-    wa_put_gain(cfg.mult1_q16);
-    wa_puts(" ");
-    wa_put_gain(cfg.mult2_q16);
+    wa_put_int(cfg.mode);
     wa_puts(" ");
     wa_put_int(cfg.idle_ms);
-    wa_puts(" ");
-    wa_put_int(cfg.min_move);
+
+    for (int i = 0; i < WA_POINTS; i++) {
+        wa_puts(" ");
+        wa_put_int(cfg.curve_x[i]);
+        wa_puts(" ");
+        wa_put_gain(cfg.curve_gain_q16[i]);
+    }
     wa_puts("\r\n");
 }
 
@@ -488,7 +547,7 @@ static bool wa_parse_int(const char **cursor, int64_t *out) {
     }
     while (*p >= '0' && *p <= '9') {
         value = value * 10 + (*p - '0');
-        if (value > 2000000000LL) {
+        if (value > (int64_t)WA_MAX_SPEED) {
             return false;
         }
         p++;
@@ -533,7 +592,7 @@ static bool wa_parse_gain(const char **cursor, uint32_t *out) {
     }
 
     uint64_t value = (integer << 16) + (fraction << 16) / scale;
-    if (value < WA_MIN_MULT_Q16 || (int64_t)value > WA_MAX_MULT_Q16) {
+    if (value < 1 || (int64_t)value > WA_MAX_MULT_Q16) {
         return false;
     }
     *out = (uint32_t)value;
@@ -543,19 +602,28 @@ static bool wa_parse_gain(const char **cursor, uint32_t *out) {
 
 static int wa_parse_conf(const char *line, struct wa_config *cfg) {
     const char *p = line + 4; /* after "CONF" */
-    int64_t mousespeed;
-    int64_t threshold1;
-    int64_t threshold2;
-    uint32_t mult1;
-    uint32_t mult2;
+    int64_t mode;
     int64_t idle_ms;
-    int64_t min_move;
 
-    if (!wa_parse_int(&p, &mousespeed) || !wa_parse_int(&p, &threshold1) ||
-        !wa_parse_int(&p, &threshold2) || !wa_parse_gain(&p, &mult1) ||
-        !wa_parse_gain(&p, &mult2) || !wa_parse_int(&p, &idle_ms) ||
-        !wa_parse_int(&p, &min_move)) {
+    if (!wa_parse_int(&p, &mode) || !wa_parse_int(&p, &idle_ms)) {
         return -EINVAL;
+    }
+
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->mode = (uint8_t)MIN(mode, 1);
+    cfg->idle_ms = (uint16_t)MIN(idle_ms, 1000);
+
+    for (int i = 0; i < WA_POINTS; i++) {
+        int64_t x;
+
+        if (!wa_parse_int(&p, &x)) {
+            return -EINVAL;
+        }
+        cfg->curve_x[i] = (uint32_t)x;
+
+        if (!wa_parse_gain(&p, &cfg->curve_gain_q16[i])) {
+            return -EINVAL;
+        }
     }
 
     wa_skip_spaces(&p);
@@ -563,21 +631,6 @@ static int wa_parse_conf(const char *line, struct wa_config *cfg) {
         return -EINVAL;
     }
 
-    if (mousespeed < 0 || mousespeed > 2) {
-        return -EINVAL;
-    }
-    if (threshold1 > (int64_t)WA_MAX_THRESHOLD || threshold2 > (int64_t)WA_MAX_THRESHOLD) {
-        return -EINVAL;
-    }
-
-    memset(cfg, 0, sizeof(*cfg));
-    cfg->mousespeed = (uint8_t)mousespeed;
-    cfg->threshold1 = (uint32_t)threshold1;
-    cfg->threshold2 = (uint32_t)threshold2;
-    cfg->mult1_q16 = mult1;
-    cfg->mult2_q16 = mult2;
-    cfg->idle_ms = (uint16_t)MIN(idle_ms, (int64_t)65535);
-    cfg->min_move = (uint16_t)MIN(min_move, (int64_t)65535);
     wa_finish_config(cfg);
     return wa_validate_fields(cfg) ? 0 : -EINVAL;
 }
@@ -604,7 +657,7 @@ static void wa_process_line(char *line) {
     if (!strcmp(line, "PING")) {
         wa_puts("PONG\r\n");
     } else if (!strcmp(line, "INFO")) {
-        wa_puts("UFA-WINACCEL 12 1 2000000000\r\n");
+        wa_puts("UFA-WINACCEL 13 5 2000000000\r\n");
     } else if (!strcmp(line, "GET")) {
         wa_print_config();
     } else if (!strcmp(line, "SAVE")) {
@@ -651,8 +704,8 @@ static void wa_process_line(char *line) {
         sys_reboot(SYS_REBOOT_WARM);
 #endif
     } else if (!strcmp(line, "HELP")) {
-        wa_puts("PING | INFO | GET | CONF <mousespeed> <t1> <t2> <m1> <m2> "
-                "<min_move> | SAVE | RESET | BOOT\r\n");
+        wa_puts("PING | INFO | GET | CONF <mode> <idle_ms> <x0> <g0> ... <x4> <g4> | "
+                "SAVE | RESET | BOOT\r\n");
     } else {
         wa_puts("ERR cmd\r\n");
     }
@@ -669,7 +722,7 @@ static void wa_cmd_thread(void *unused1, void *unused2, void *unused3) {
     while (!device_is_ready(wa_uart)) {
         k_msleep(100);
     }
-    wa_puts("UFA-WINACCEL 12 ready\r\n");
+    wa_puts("UFA-WINACCEL 13 ready\r\n");
 
     while (1) {
         uint8_t ch;
@@ -692,7 +745,7 @@ static void wa_cmd_thread(void *unused1, void *unused2, void *unused3) {
     }
 }
 
-K_THREAD_STACK_DEFINE(wa_cmd_stack, 2048);
+K_THREAD_STACK_DEFINE(wa_cmd_stack, 2560);
 static struct k_thread wa_cmd_thread_data;
 
 static int wa_cmd_start(void) {
