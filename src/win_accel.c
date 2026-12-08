@@ -347,30 +347,34 @@ static void zoom_reset(struct wa_state *st) { st->zoom_factor_q16 = ZOOM_UNIT; }
 
 static int32_t zoom_update(struct wa_state *st, const struct wa_config *cfg, uint32_t v_q16,
                            uint32_t dt_ms) {
-#if IS_ENABLED(CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE)
+    ARG_UNUSED(dt_ms);
+
+    int32_t zf;
+
     if (v_q16 < cfg->t1_q16) {
         /*
-         * mouseaccel belongs to the curve only: below the threshold the gain
-         * is the curve value, approached at the mouseaccel rate.
+         * Non-linear region: pure curve, capped by its own top point, and
+         * applied instantly - no smoothing, no ramp.  mouseaccel scales the
+         * curve value itself.
          */
-        int32_t target = zoom_state_map(v_q16);
-        int32_t zf = st->zoom_factor_q16;
-        int64_t step = ((int64_t)cfg->accel_q16 * (target - zf) * dt_ms) >> 16;
-
-        if (step == 0 && target != zf) {
-            step = (target > zf) ? 1 : -1;
-        }
-        zf = (int32_t)CLAMP((int64_t)zf + step, (int64_t)MIN(target, zf), (int64_t)MAX(target, zf));
-        st->zoom_factor_q16 = zf;
-        return zf;
-    }
+#if IS_ENABLED(CONFIG_ZMK_INPUT_PROCESSOR_ZOOM_STATE)
+        zf = (int32_t)(((int64_t)zoom_state_map(v_q16) * cfg->accel_q16) >> 16);
+#else
+        zf = 65536;
 #endif
+    } else {
+        /*
+         * Linear region: pure threshold algorithm.  Threshold ignores the
+         * curve entirely and takes effect on the very frame it is crossed.
+         */
+        zf = zoom_target(cfg, v_q16);
+    }
 
-    /* threshold side: independent, takes effect immediately, no mouseaccel */
-    int32_t target = zoom_target(cfg, v_q16);
-
-    st->zoom_factor_q16 = target;
-    return target;
+    if (zf < 65536) {
+        zf = 65536;
+    }
+    st->zoom_factor_q16 = zf;
+    return zf;
 }
 
 static int wa_handle(const struct device *dev, struct input_event *event, uint32_t param1,
