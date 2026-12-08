@@ -7,3 +7,7 @@ properties:
     type: int
     required: true
     const: 0
+
+  # Accepted for compatibility with ZMK's input listener; not used here.
+  track-remainders:
+    type: boolean
