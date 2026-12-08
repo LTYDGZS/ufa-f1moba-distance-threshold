@@ -20,7 +20,7 @@
  *
  * CDC protocol:
  *   PING
- *   INFO    -> UFA-WINACCEL 36 1 2000000000
+ *   INFO    -> UFA-WINACCEL 37 1 2000000000
  *   GET     -> CFG 27 <enabled> <cap> <x0> <y0> ... <x4> <y4>
  *   CONF <enabled> <cap> <x0> <y0> ... <x4> <y4>   -> OK / ERR range
  *   SAVE / RESET / BOOT / HELP
@@ -51,8 +51,8 @@
 #include <stdint.h>
 #include <string.h>
 
-#define WA_MAGIC 0x57414433u /* "WAD3" */
-#define WA_VERSION 36
+#define WA_MAGIC 0x57414434u /* "WAD4" */
+#define WA_VERSION 37
 #define WA_MAX_LINE 200
 #define WA_POINTS 5
 #define WA_MAX_VALUE 2000000000
@@ -77,6 +77,8 @@ struct wa_config {
     uint32_t step_q16;     /* gain staircase step, 0 = smooth */
     uint32_t x[WA_POINTS];
     uint32_t y[WA_POINTS];
+    uint32_t dx[WA_POINTS]; /* decay curve: speed */
+    uint32_t dy[WA_POINTS]; /* decay curve: rate multiplier */
     uint32_t crc;
 };
 
@@ -125,6 +127,14 @@ static bool wa_valid(const struct wa_config *cfg) {
         return false;
     }
     for (int i = 0; i < WA_POINTS; i++) {
+        if (cfg->dy[i] < 1) {
+            return false;
+        }
+        if (i > 0 && cfg->dx[i] <= cfg->dx[i - 1]) {
+            return false;
+        }
+    }
+    for (int i = 0; i < WA_POINTS; i++) {
         if (cfg->y[i] < 1) {
             return false;
         }
@@ -161,6 +171,10 @@ static void wa_defaults(struct wa_config *cfg) {
     cfg->y[3] = 4 << 16;
     cfg->x[4] = 40 << 16;
     cfg->y[4] = 6 << 16;
+    for (int i = 0; i < WA_POINTS; i++) {
+        cfg->dx[i] = cfg->x[i];
+        cfg->dy[i] = 1 << 16;
+    }
     wa_finish(cfg);
 }
 
@@ -251,6 +265,36 @@ static int64_t wa_tangent(const struct wa_config *cfg, int i) {
         dx = (int64_t)cfg->x[i + 1] - (int64_t)cfg->x[i - 1];
     }
     return dx > 0 ? (dy << 16) / dx : 0;
+}
+
+static int32_t wa_curve_pts(const uint32_t *xs, const uint32_t *ys, uint32_t v_q16) {
+    if (v_q16 <= xs[0]) {
+        return (int32_t)ys[0];
+    }
+    if (v_q16 >= xs[WA_POINTS - 1]) {
+        return (int32_t)ys[WA_POINTS - 1];
+    }
+    int i = 0;
+    while (i < WA_POINTS - 2 && v_q16 >= xs[i + 1]) {
+        i++;
+    }
+    int64_t x0 = xs[i], x1 = xs[i + 1];
+    int64_t y0 = ys[i], y1 = ys[i + 1];
+    int64_t span = x1 - x0;
+    int64_t t = ((int64_t)(v_q16 - x0) << 16) / span;
+    int64_t t2 = (t * t) >> 16;
+    int64_t t3 = (t2 * t) >> 16;
+    int64_t h00 = (2 * t3) - (3 * t2) + 65536;
+    int64_t h10 = t3 - (2 * t2) + t;
+    int64_t h01 = (-2 * t3) + (3 * t2);
+    int64_t h11 = t3 - t2;
+    int64_t m0 = (y1 - y0) << 16;
+    int64_t out = ((y0 * h00) + (y1 * h01)) >> 16;
+    out += ((span * m0) >> 16) * h10 >> 16;
+    out += ((span * m0) >> 16) * h11 >> 16;
+    if (out < MIN(y0, y1)) out = MIN(y0, y1);
+    if (out > MAX(y0, y1)) out = MAX(y0, y1);
+    return (int32_t)MAX(out, 0);
 }
 
 static int32_t wa_curve(const struct wa_config *cfg, uint32_t v_q16) {
@@ -458,7 +502,9 @@ static int wa_handle(const struct device *dev, struct input_event *event, uint32
                 active = false;
             }
             if (active) {
-                int64_t step = ((int64_t)st->cfg.decay_q16 * (int32_t)dt_ms) >> 16;
+                int32_t mult = wa_curve_pts(st->cfg.dx, st->cfg.dy, v_q16);
+                int64_t step = ((int64_t)st->cfg.decay_q16 * mult >> 16) *
+                               (int32_t)dt_ms >> 16;
                 int32_t floor_gain;
 
                 if (st->cfg.decay_mode == 0) {
@@ -632,6 +678,12 @@ static void wa_print_cfg(void) {
     wa_put_q16(cfg.step_q16);
     for (int i = 0; i < WA_POINTS; i++) {
         wa_puts(" ");
+        wa_put_q16(cfg.dx[i]);
+        wa_puts(" ");
+        wa_put_q16(cfg.dy[i]);
+    }
+    for (int i = 0; i < WA_POINTS; i++) {
+        wa_puts(" ");
         wa_put_q16(cfg.x[i]);
         wa_puts(" ");
         wa_put_q16(cfg.y[i]);
@@ -693,6 +745,7 @@ static bool wa_parse_conf(const char *line, struct wa_config *cfg) {
     uint32_t rate_raw;
     bool rate_neg = false;
     uint32_t xs[WA_POINTS], ys[WA_POINTS];
+    uint32_t dxs[WA_POINTS], dys[WA_POINTS];
 
     if (!wa_parse_num(&p, &enabled) || !wa_parse_num(&p, &cap) ||
         !wa_parse_num(&p, &split) || !wa_parse_num(&p, &slope) ||
@@ -720,6 +773,11 @@ static bool wa_parse_conf(const char *line, struct wa_config *cfg) {
         return false;
     }
     for (int i = 0; i < WA_POINTS; i++) {
+        if (!wa_parse_num(&p, &dxs[i]) || !wa_parse_num(&p, &dys[i])) {
+            return false;
+        }
+    }
+    for (int i = 0; i < WA_POINTS; i++) {
         if (!wa_parse_num(&p, &xs[i]) || !wa_parse_num(&p, &ys[i])) {
             return false;
         }
@@ -745,6 +803,8 @@ static bool wa_parse_conf(const char *line, struct wa_config *cfg) {
     for (int i = 0; i < WA_POINTS; i++) {
         cfg->x[i] = xs[i];
         cfg->y[i] = ys[i];
+        cfg->dx[i] = dxs[i];
+        cfg->dy[i] = dys[i];
     }
     wa_finish(cfg);
     return wa_valid(cfg);
@@ -771,7 +831,7 @@ static void wa_line(char *line) {
     if (!strcmp(line, "PING")) {
         wa_puts("PONG\r\n");
     } else if (!strcmp(line, "INFO")) {
-        wa_puts("UFA-WINACCEL 36 1 2000000000\r\n");
+        wa_puts("UFA-WINACCEL 37 1 2000000000\r\n");
     } else if (!strcmp(line, "GET")) {
         wa_print_cfg();
     } else if (!strcmp(line, "SAVE")) {
@@ -831,7 +891,7 @@ static void wa_cmd_thread(void *a, void *b, void *c) {
     while (!device_is_ready(wa_uart)) {
         k_msleep(100);
     }
-    wa_puts("UFA-WINACCEL 36 ready\r\n");
+    wa_puts("UFA-WINACCEL 37 ready\r\n");
 
     while (1) {
         uint8_t ch;
