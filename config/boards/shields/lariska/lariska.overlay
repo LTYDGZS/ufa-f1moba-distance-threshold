@@ -14,10 +14,6 @@
         #input-processor-cells = <0>;
     };
 
-    ballistic_z: ballistic_z {
-        compatible = "zmk,input-processor-ballistic-z";
-        #input-processor-cells = <0>;
-    };
 
     vbatt: vbatt {
         compatible = "zmk,battery-voltage-divider";
