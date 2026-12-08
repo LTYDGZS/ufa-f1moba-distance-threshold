@@ -55,8 +55,8 @@
 #include <stdint.h>
 #include <string.h>
 
-#define WA_MAGIC 0x57414348u /* "WACH" */
-#define WA_VERSION 17
+#define WA_MAGIC 0x57414349u /* "WACI" */
+#define WA_VERSION 18
 #define WA_MAX_LINE 240
 #define WA_POINTS 5
 #define WA_MAX_LEVELS 4
@@ -813,7 +813,7 @@ static void wa_process_line(char *line) {
     if (!strcmp(line, "PING")) {
         wa_puts("PONG\r\n");
     } else if (!strcmp(line, "INFO")) {
-        wa_puts("UFA-WINACCEL 17 5 2000000000\r\n");
+        wa_puts("UFA-WINACCEL 18 5 2000000000\r\n");
     } else if (!strcmp(line, "GET")) {
         wa_print_config();
     } else if (!strcmp(line, "SAVE")) {
@@ -878,7 +878,7 @@ static void wa_cmd_thread(void *unused1, void *unused2, void *unused3) {
     while (!device_is_ready(wa_uart)) {
         k_msleep(100);
     }
-    wa_puts("UFA-WINACCEL 17 ready\r\n");
+    wa_puts("UFA-WINACCEL 18 ready\r\n");
 
     while (1) {
         uint8_t ch;
