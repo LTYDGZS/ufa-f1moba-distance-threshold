@@ -30,7 +30,7 @@
             trigger-period-ms = <3>;
             x-input-code = <INPUT_REL_HWHEEL>;
             y-input-code = <INPUT_REL_WHEEL>;
-            time-to-max-speed-ms = <100>;
+            time-to-max-speed-ms = <1>;
             acceleration-exponent = <0>;
         };
 

@@ -492,24 +492,11 @@ static int wa_handle(const struct device *dev, struct input_event *event, uint32
         return ZMK_INPUT_PROC_CONTINUE;
     }
 
-    if (event->code == INPUT_REL_X) {
-        st->dx = CLAMP(event->value, -32767, 32767);
-        st->have_x = true;
-    } else {
-        st->dy = CLAMP(event->value, -32767, 32767);
-        st->have_y = true;
-    }
-    event->value = 0;
+    int32_t value = CLAMP(event->value, -32767, 32767);
 
-    if (!event->sync) {
+    if (value == 0) {
         return ZMK_INPUT_PROC_CONTINUE;
     }
-
-    int32_t dx = st->have_x ? st->dx : 0;
-    int32_t dy = st->have_y ? st->dy : 0;
-
-    st->have_x = false;
-    st->have_y = false;
 
     uint64_t now_us = k_ticks_to_us_floor64(k_uptime_ticks());
     uint64_t dt_us = (st->last_us && now_us > st->last_us) ? now_us - st->last_us : 1000;
@@ -518,151 +505,22 @@ static int wa_handle(const struct device *dev, struct input_event *event, uint32
 
     uint32_t dt_ms = (uint32_t)MAX(1ULL, dt_us / 1000);
 
-    if (dt_ms > 10) {
-        dt_ms = 10;
+    if (dt_ms > 20) {
+        dt_ms = 20;
     }
 
-    if (st->cfg.mode) {
-        /* XP mode: each axis is accelerated on its own, using its own speed */
-        uint32_t vx = (uint32_t)(((uint64_t)(dx < 0 ? -dx : dx) << 16) / dt_ms);
-        uint32_t vy = (uint32_t)(((uint64_t)(dy < 0 ? -dy : dy) << 16) / dt_ms);
-        int32_t gx = wa_finish_gain(&st->cfg, vx, wa_xp_gain(&st->cfg, vx),
-                                    &st->prev_gain_x, dt_ms, false);
-        int32_t gy = wa_finish_gain(&st->cfg, vy, wa_xp_gain(&st->cfg, vy),
-                                    &st->prev_gain_y, dt_ms, false);
-        int32_t ox = wa_scale(dx, gx, &st->rem_x);
-        int32_t oy = wa_scale(dy, gy, &st->rem_y);
-
-        if (st->cfg.cap_q16 > 0) {
-            int32_t cap = (int32_t)(st->cfg.cap_q16 >> 16);
-
-            if (cap < 1) {
-                cap = 1;
-            }
-            ox = CLAMP(ox, -cap, cap);
-            oy = CLAMP(oy, -cap, cap);
-        }
-        if (ox != 0 || oy != 0) {
-            zmk_hid_mouse_movement_set((int16_t)ox, (int16_t)oy);
-            zmk_endpoint_send_mouse_report();
-            zmk_hid_mouse_movement_set(0, 0);
-        }
-        return ZMK_INPUT_PROC_STOP;
-    }
-
-    uint32_t mag = wa_isqrt((int64_t)dx * dx + (int64_t)dy * dy);
-    uint32_t v_q16 = (uint32_t)(((uint64_t)mag << 16) / dt_ms);
+    uint32_t speed_q16 = (uint32_t)(((uint64_t)(value < 0 ? -value : value) << 16) / dt_ms);
     int32_t gain;
 
     if (st->cfg.mode) {
-        /* classic XP mode: segmented threshold acceleration */
-        int32_t t1 = (int32_t)st->cfg.xp_t1_q16;
-        int32_t t2 = (int32_t)st->cfg.xp_t2_q16;
-        int32_t accel = (int32_t)st->cfg.xp_accel_q16;
-        int32_t speed = (int32_t)st->cfg.xp_speed_q16;
-
-        if ((int32_t)v_q16 <= t1) {
-            gain = 65536;
-        } else if (t2 <= t1 || (int32_t)v_q16 >= t2) {
-            gain = speed;
-        } else {
-            gain = accel + (int32_t)(((int64_t)(speed - accel) *
-                                      ((int32_t)v_q16 - t1)) / (t2 - t1));
-        }
-    } else if (!st->cfg.reverse) {
-        /* forward: non-linear curve first, then the linear ramp */
-        if (v_q16 < st->cfg.split_q16) {
-            gain = wa_curve(&st->cfg, v_q16);
-        } else {
-            int32_t base = wa_curve(&st->cfg, st->cfg.split_q16);
-            int64_t lin = base + (((int64_t)st->cfg.slope_q16 *
-                                   (int32_t)(v_q16 - st->cfg.split_q16)) >> 16);
-
-            if (lin > (int64_t)st->cfg.y[WA_POINTS - 1]) {
-                lin = st->cfg.y[WA_POINTS - 1];
-            }
-            gain = (int32_t)lin;
-        }
+        gain = wa_finish_gain(&st->cfg, speed_q16, wa_xp_gain(&st->cfg, speed_q16),
+                              &st->prev_gain, dt_ms, false);
     } else {
-        /* reverse: linear ramp first, then the non-linear curve */
-        if (v_q16 < st->cfg.split_q16) {
-            int32_t base = wa_curve(&st->cfg, st->cfg.split_q16);
-            int64_t span = st->cfg.split_q16;
-
-            if (span < 1) {
-                span = 1;
-            }
-            gain = (int32_t)(65536 + ((int64_t)(base - 65536) * v_q16) / span);
-        } else {
-            gain = wa_curve(&st->cfg, v_q16);
-        }
+        gain = wa_curve(&st->cfg, speed_q16);
+        gain = wa_finish_gain(&st->cfg, speed_q16, gain, &st->prev_gain, dt_ms, true);
     }
 
-    g_tel_v = v_q16 >> 16;
-    g_tel_gain = (uint32_t)gain;
-
-    /* rise rate: linear or non-linear, negative means slower */
-    {
-        int64_t extra = 0;
-        const int32_t rate = st->cfg.rate_q16;
-
-        if (rate != 0) {
-            int64_t v2 = ((int64_t)v_q16 * (int32_t)v_q16) >> 16;
-            extra = ((int64_t)rate * v2) / ((int64_t)40 << 16);
-            gain = (int32_t)((int64_t)gain + extra);
-        }
-        /* global sensitivity */
-        gain = (int32_t)(((int64_t)gain * st->cfg.sens_q16) >> 16);
-        /* maximum rate: plain ceiling on the gain */
-        if (st->cfg.max_gain_q16 > 0 && gain > (int32_t)st->cfg.max_gain_q16) {
-            gain = (int32_t)st->cfg.max_gain_q16;
-        }
-        /* decay rate: when the requested gain drops, let it fall at a limited
-         * speed instead of snapping.  0 = no smoothing. */
-        if (st->cfg.decay_q16 > 0) {
-            bool active = true;
-
-            if (st->cfg.decay_thr1_q16 > 0 && v_q16 < st->cfg.decay_thr1_q16) {
-                active = false;
-            }
-            if (st->cfg.decay_thr2_q16 > 0 && v_q16 > st->cfg.decay_thr2_q16) {
-                active = false;
-            }
-            if (active) {
-                int32_t mult = wa_curve_pts(st->cfg.dx, st->cfg.dy, v_q16);
-                int64_t step = ((int64_t)st->cfg.decay_q16 * mult >> 16) *
-                               (int32_t)dt_ms >> 16;
-                int32_t floor_gain;
-
-                if (st->cfg.decay_mode == 0) {
-                    floor_gain = st->prev_gain - (int32_t)step;
-                } else {
-                    floor_gain = (int32_t)(((int64_t)st->prev_gain * (65536 - step)) >> 16);
-                }
-                if (floor_gain < 65536) {
-                    floor_gain = 65536;
-                }
-                if (gain < floor_gain) {
-                    gain = floor_gain;
-                }
-            }
-        }
-        st->prev_gain = gain;
-
-    /* staircase: quantise the gain to discrete levels */
-    if (st->cfg.step_q16 > 0) {
-        gain = (gain / (int32_t)st->cfg.step_q16) * (int32_t)st->cfg.step_q16;
-        if (gain < 65536) {
-            gain = 65536;
-        }
-    }
-        if (gain < (int32_t)((5 << 16) / 100)) {
-            gain = (int32_t)((5 << 16) / 100);
-        }
-    }
-
-    int32_t out_x = wa_scale(dx, gain, &st->rem_x);
-    int32_t out_y = wa_scale(dy, gain, &st->rem_y);
+    int32_t out = wa_scale(value, gain, event->code == INPUT_REL_X ? &st->rem_x : &st->rem_y);
 
     if (st->cfg.cap_q16 > 0) {
         int32_t cap = (int32_t)(st->cfg.cap_q16 >> 16);
@@ -670,17 +528,11 @@ static int wa_handle(const struct device *dev, struct input_event *event, uint32
         if (cap < 1) {
             cap = 1;
         }
-        out_x = CLAMP(out_x, -cap, cap);
-        out_y = CLAMP(out_y, -cap, cap);
+        out = CLAMP(out, -cap, cap);
     }
 
-    if (out_x != 0 || out_y != 0) {
-        zmk_hid_mouse_movement_set((int16_t)out_x, (int16_t)out_y);
-        zmk_endpoint_send_mouse_report();
-        zmk_hid_mouse_movement_set(0, 0);
-    }
-
-    return ZMK_INPUT_PROC_STOP;
+    event->value = out;
+    return ZMK_INPUT_PROC_CONTINUE;
 }
 
 static int wa_init(const struct device *dev) {
