@@ -20,7 +20,7 @@
  *
  * CDC protocol:
  *   PING
- *   INFO    -> UFA-WINACCEL 41 1 2000000000
+ *   INFO    -> UFA-WINACCEL 42 1 2000000000
  *   GET     -> CFG 27 <enabled> <cap> <x0> <y0> ... <x4> <y4>
  *   CONF <enabled> <cap> <x0> <y0> ... <x4> <y4>   -> OK / ERR range
  *   SAVE / RESET / BOOT / HELP
@@ -51,8 +51,8 @@
 #include <stdint.h>
 #include <string.h>
 
-#define WA_MAGIC 0x57414438u /* "WAD8" */
-#define WA_VERSION 41
+#define WA_MAGIC 0x57414439u /* "WAD9" */
+#define WA_VERSION 42
 #define WA_MAX_LINE 200
 #define WA_POINTS 5
 #define WA_MAX_VALUE 2000000000
@@ -520,6 +520,9 @@ static int wa_handle(const struct device *dev, struct input_event *event, uint32
         gain = wa_finish_gain(&st->cfg, speed_q16, gain, &st->prev_gain, dt_ms, true);
     }
 
+    g_tel_v = speed_q16 >> 16;
+    g_tel_gain = (uint32_t)gain;
+
     int32_t out = wa_scale(value, gain, event->code == INPUT_REL_X ? &st->rem_x : &st->rem_y);
 
     if (st->cfg.cap_q16 > 0) {
@@ -740,6 +743,16 @@ int wa_hid_cmd(const uint8_t *in, size_t len, uint8_t *out, size_t out_len) {
         out[0] = WA_HID_OK;
         return 0;
     }
+    case WA_HID_OP_STATUS:
+        out[0] = WA_HID_OK;
+        {
+            uint32_t v = g_tel_v;
+            uint32_t g = g_tel_gain;
+
+            memcpy(&out[1], &v, 4);
+            memcpy(&out[5], &g, 4);
+        }
+        return 0;
     case WA_HID_OP_BOOT:
         k_work_submit(&wa_boot_job);
         out[0] = WA_HID_OK;
@@ -1035,7 +1048,7 @@ static void wa_line(char *line) {
     if (!strcmp(line, "PING")) {
         wa_puts("PONG\r\n");
     } else if (!strcmp(line, "INFO")) {
-        wa_puts("UFA-WINACCEL 41 1 2000000000\r\n");
+        wa_puts("UFA-WINACCEL 42 1 2000000000\r\n");
     } else if (!strcmp(line, "GET")) {
         wa_print_cfg();
     } else if (!strcmp(line, "SAVE")) {
@@ -1095,7 +1108,7 @@ static void wa_cmd_thread(void *a, void *b, void *c) {
     while (!device_is_ready(wa_uart)) {
         k_msleep(100);
     }
-    wa_puts("UFA-WINACCEL 41 ready\r\n");
+    wa_puts("UFA-WINACCEL 42 ready\r\n");
 
     while (1) {
         uint8_t ch;

@@ -16,6 +16,7 @@
 #define WA_HID_OP_SAVE 0x04
 #define WA_HID_OP_RESET 0x05
 #define WA_HID_OP_BOOT 0x06
+#define WA_HID_OP_STATUS 0x07
 
 #define WA_HID_OK 0xA5
 #define WA_HID_ERR 0xEE
