@@ -148,6 +148,11 @@ encoder: &qdec0 {
     ufa_cfg_uart: ufa_cfg_uart {
         compatible = "zephyr,cdc-acm-uart";
     };
+
+    hid_dev_1: hid_dev_1 {
+        compatible = "zephyr,hid-device";
+        status = "okay";
+    };
 };
 
 // / {
