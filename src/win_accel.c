@@ -20,7 +20,7 @@
  *
  * CDC protocol:
  *   PING
- *   INFO    -> UFA-WINACCEL 43 1 2000000000
+ *   INFO    -> UFA-WINACCEL 50 1 2000000000
  *   GET     -> CFG 27 <enabled> <cap> <x0> <y0> ... <x4> <y4>
  *   CONF <enabled> <cap> <x0> <y0> ... <x4> <y4>   -> OK / ERR range
  *   SAVE / RESET / BOOT / HELP
@@ -51,10 +51,11 @@
 #include <stdint.h>
 #include <string.h>
 
-#define WA_MAGIC 0x57414441u /* "WADA" */
-#define WA_VERSION 43
+#define WA_MAGIC 0x57414442u /* "WADB" */
+#define WA_VERSION 50
 #define WA_MAX_LINE 200
 #define WA_POINTS 5
+#define WA_WIN 8
 #define WA_MAX_VALUE 2000000000
 #define WA_UNIT (1 << 16)
 
@@ -97,6 +98,14 @@ struct wa_state {
     int32_t prev_gain;
     int32_t prev_gain_x;
     int32_t prev_gain_y;
+    int64_t raw_x;
+    int64_t raw_y;
+    int64_t sent_x;
+    int64_t sent_y;
+    int32_t win_dx[WA_WIN];
+    int32_t win_dy[WA_WIN];
+    uint32_t win_dt[WA_WIN];
+    uint8_t win_pos;
     bool have_x;
     bool have_y;
     int32_t dx;
@@ -494,36 +503,65 @@ static int wa_handle(const struct device *dev, struct input_event *event, uint32
 
     int32_t value = CLAMP(event->value, -32767, 32767);
 
-    if (value == 0) {
-        return ZMK_INPUT_PROC_CONTINUE;
-    }
-
     uint64_t now_us = k_ticks_to_us_floor64(k_uptime_ticks());
     uint64_t dt_us = (st->last_us && now_us > st->last_us) ? now_us - st->last_us : 1000;
 
     st->last_us = now_us;
 
-    uint32_t dt_ms = (uint32_t)MAX(1ULL, dt_us / 1000);
+    uint32_t dt_ms = (uint32_t)MAX(1ULL, MIN(20ULL, dt_us / 1000));
 
-    if (dt_ms > 20) {
-        dt_ms = 20;
+    /* fixed-window speed: average of the last WA_WIN events, independent of
+     * per-report jitter */
+    st->win_dt[st->win_pos] = dt_ms;
+    st->win_dx[st->win_pos] = event->code == INPUT_REL_X ? value : 0;
+    st->win_dy[st->win_pos] = event->code == INPUT_REL_Y ? value : 0;
+    st->win_pos = (uint8_t)((st->win_pos + 1) % WA_WIN);
+
+    int64_t sum_d = 0;
+    int64_t sum_dt = 0;
+
+    for (int i = 0; i < WA_WIN; i++) {
+        sum_d += (int64_t)st->win_dx[i] * st->win_dx[i] + (int64_t)st->win_dy[i] * st->win_dy[i];
+        sum_dt += st->win_dt[i];
     }
 
-    uint32_t speed_q16 = (uint32_t)(((uint64_t)(value < 0 ? -value : value) << 16) / dt_ms);
-    int32_t gain;
+    if (sum_dt < 1) {
+        sum_dt = 1;
+    }
 
-    if (st->cfg.mode) {
-        gain = wa_finish_gain(&st->cfg, speed_q16, wa_xp_gain(&st->cfg, speed_q16),
-                              &st->prev_gain, dt_ms, false);
-    } else {
-        gain = wa_curve(&st->cfg, speed_q16);
-        gain = wa_finish_gain(&st->cfg, speed_q16, gain, &st->prev_gain, dt_ms, true);
+    uint32_t mag = wa_isqrt((uint64_t)sum_d);
+    uint32_t speed_q16 = (uint32_t)(((uint64_t)mag << 16) / sum_dt);
+
+    int32_t gain = wa_curve(&st->cfg, speed_q16);
+
+    gain = (int32_t)(((int64_t)gain * st->cfg.sens_q16) >> 16);
+    if (st->cfg.max_gain_q16 > 0 && gain > (int32_t)st->cfg.max_gain_q16) {
+        gain = (int32_t)st->cfg.max_gain_q16;
+    }
+    if (gain < 65536) {
+        gain = 65536;
     }
 
     g_tel_v = speed_q16;
     g_tel_gain = (uint32_t)gain;
 
-    int32_t out = wa_scale(value, gain, event->code == INPUT_REL_X ? &st->rem_x : &st->rem_y);
+    /* absolute position mapping: the emitted cursor position is a pure
+     * function of the accumulated physical movement under the current gain */
+    if (event->code == INPUT_REL_X) {
+        st->raw_x += value;
+    } else {
+        st->raw_y += value;
+    }
+
+    int64_t target_x = (st->raw_x * gain) >> 16;
+    int64_t target_y = (st->raw_y * gain) >> 16;
+    int64_t dx_out = target_x - st->sent_x;
+    int64_t dy_out = target_y - st->sent_y;
+
+    st->sent_x = target_x;
+    st->sent_y = target_y;
+
+    int32_t out = (int32_t)CLAMP(event->code == INPUT_REL_X ? dx_out : dy_out, -32767, 32767);
 
     if (st->cfg.cap_q16 > 0) {
         int32_t cap = (int32_t)(st->cfg.cap_q16 >> 16);
@@ -1048,7 +1086,7 @@ static void wa_line(char *line) {
     if (!strcmp(line, "PING")) {
         wa_puts("PONG\r\n");
     } else if (!strcmp(line, "INFO")) {
-        wa_puts("UFA-WINACCEL 43 1 2000000000\r\n");
+        wa_puts("UFA-WINACCEL 50 1 2000000000\r\n");
     } else if (!strcmp(line, "GET")) {
         wa_print_cfg();
     } else if (!strcmp(line, "SAVE")) {
@@ -1108,7 +1146,7 @@ static void wa_cmd_thread(void *a, void *b, void *c) {
     while (!device_is_ready(wa_uart)) {
         k_msleep(100);
     }
-    wa_puts("UFA-WINACCEL 43 ready\r\n");
+    wa_puts("UFA-WINACCEL 50 ready\r\n");
 
     while (1) {
         uint8_t ch;
