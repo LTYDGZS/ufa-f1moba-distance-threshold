@@ -1,0 +1,172 @@
+#include <dt-bindings/zmk/matrix_transform.h>
+#include "mouse_leds.dtsi"
+
+/ {
+    chosen {
+        zmk,battery = &vbatt;
+        zmk,kscan = &kscan0;
+        zmk,matrix-transform = &default_transform;
+		zmk,backlight = &backlight;
+    }; 
+
+    win_accel: win_accel {
+        compatible = "zmk,input-processor-win-accel";
+        #input-processor-cells = <0>;
+    };
+
+
+
+    vbatt: vbatt {
+        compatible = "zmk,battery-voltage-divider";
+        io-channels = <&adc 7>;
+        output-ohms = <400000>;
+        full-ohms = <(1000000 + 400000)>;
+    };
+
+    default_transform: keymap_transform0 {
+        compatible = "zmk,matrix-transform";
+        columns = <6>;
+        rows = <1>;
+
+        map = <
+            RC(0,0)
+            RC(0,1)
+            RC(0,2)
+            RC(0,3)
+            RC(0,4)
+        >;
+    };
+
+    kscan0: kscan {
+        compatible = "zmk,kscan-gpio-direct";
+        wakeup-source;
+        input-gpios
+            = <&gpio0 30 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>
+            , <&gpio0 29 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>
+            , <&gpio0 28 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>
+            , <&gpio0 2 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>
+            , <&gpio0 3 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>
+            ;
+    };
+
+    // encoder: encoder {
+    //     compatible = "alps,ec11";
+    //     a-gpios = <&gpio0 1 (GPIO_ACTIVE_HIGH)>;
+    //     b-gpios = <&gpio0 0 (GPIO_ACTIVE_HIGH)>;
+    //     steps = <48>;
+    //     status = "okay";
+    // };
+
+    sensors: sensors {
+        compatible = "zmk,keymap-sensors";
+        sensors = <&encoder>;
+        triggers-per-rotation = <24>;
+    };
+
+};
+
+&pinctrl {
+	qdec_default: qdec_default {
+		group1 {
+			psels = <NRF_PSEL(QDEC_A, 0, 1)>,
+			<NRF_PSEL(QDEC_B, 0, 0)>;
+			// bias-pull-up;
+		};
+	};
+	
+	
+	// need second set of pins defined if deep sleep is enabled
+	qdec_sleep: qdec_sleep {
+		group1 {
+			psels = <NRF_PSEL(QDEC_A, 0, 1)>,
+			<NRF_PSEL(QDEC_B, 0, 0)>;
+			// bias-pull-up; // TODO: find out if this makes sense with low-power-enable
+			low-power-enable;
+		};
+	};
+};
+
+// Set up the QDEC hardware based driver and give it the same label as the deleted node.
+encoder: &qdec0 {
+	status = "okay";
+	led-pre = <0>;
+	steps = <48>;
+	pinctrl-0 = <&qdec_default>;
+	pinctrl-1 = <&qdec_sleep>;
+	pinctrl-names = "default", "sleep";
+};
+
+&pinctrl {
+	spi2_default: spi2_default {
+		group1 {
+			psels = <NRF_PSEL(SPIM_SCK, 0, 6)>,
+			<NRF_PSEL(SPIM_MOSI, 0, 5)>,
+			<NRF_PSEL(SPIM_MISO, 0, 4)>;
+		};
+	};
+	spi2_sleep: spi2_sleep {
+		group1 {
+			psels = <NRF_PSEL(SPIM_SCK, 0, 6)>,
+			<NRF_PSEL(SPIM_MOSI, 0, 5)>,
+			<NRF_PSEL(SPIM_MISO, 0, 4)>;
+			low-power-enable;
+		};
+	};
+};
+
+#include <zephyr/dt-bindings/input/input-event-codes.h>
+
+&spi2 {
+	compatible = "nordic,nrf-spim";
+    status = "okay";
+	pinctrl-0 = <&spi2_default>;
+	pinctrl-1 = <&spi2_sleep>;
+	pinctrl-names = "default", "sleep";
+	cs-gpios = <&gpio0 27 GPIO_ACTIVE_LOW>;
+
+	mou0: pd@0 {
+		compatible = "pixart,paw3395";
+	    status = "okay";
+		label = "MOU0";
+		reg = <0>;
+		spi-max-frequency = <4000000>;
+
+		// paw3395 driver parameters
+		irq-gpios = <&gpio0 7 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
+		/* DPI cycling needs zmk-behavior-sensor-attr-cycle; fixed CPI for now */
+		cpi = <1200>;
+		// swap-xy; /* optional */
+		invert-x; /* optional */
+		// invert-y; /* optional */
+		evt-type = <INPUT_EV_REL>;
+		x-input-code = <INPUT_REL_X>;
+		y-input-code = <INPUT_REL_Y>;
+	};
+};
+
+&zephyr_udc0 {
+    ufa_cfg_uart: ufa_cfg_uart {
+        compatible = "zephyr,cdc-acm-uart";
+    };
+};
+
+// / {
+//   mouse_input_listener {
+//     compatible = "zmk,input-listener";
+//     device = <&mou0>;
+//   };
+// };
+
+// /{
+// 	dpi_cycle: dpi_cycle {
+// 		compatible = "zmk,behavior-sensor-attr-cycle";
+// 		#binding-cells = <1>;
+// 		values = < 400 800 1200 2400 3200 >;
+// 		attr = <0>;
+// 		sensor_device = <&mou0>;
+// 		display-name = "DPI cycle";
+//         load_delay = <200>;
+//         save_delay = <1000>;
+// 		persistant;
+// 	};
+// };
