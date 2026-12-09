@@ -809,6 +809,10 @@ static K_WORK_DEFINE(wa_apply_job, wa_apply_wire);
 static K_WORK_DEFINE(wa_boot_job, wa_boot_work);
 
 int wa_hid_cmd(const uint8_t *in, size_t len, uint8_t *out, size_t out_len) {
+    if (len >= 1 && in[0] == WA_HID_REPORT_ID) {
+        in++;
+        len--;
+    }
     if (len < 3 || out_len < WA_HID_REPORT_SIZE) {
         return -1;
     }
