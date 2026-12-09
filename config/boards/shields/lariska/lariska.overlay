@@ -145,9 +145,6 @@ encoder: &qdec0 {
 };
 
 &zephyr_udc0 {
-    ufa_cfg_uart: ufa_cfg_uart {
-        compatible = "zephyr,cdc-acm-uart";
-    };
 
 };
 
