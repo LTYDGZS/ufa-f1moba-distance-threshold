@@ -20,7 +20,7 @@
  *
  * CDC protocol:
  *   PING
- *   INFO    -> UFA-WINACCEL 52 1 2000000000
+ *   INFO    -> UFA-WINACCEL 53 1 2000000000
  *   GET     -> CFG 27 <enabled> <cap> <x0> <y0> ... <x4> <y4>
  *   CONF <enabled> <cap> <x0> <y0> ... <x4> <y4>   -> OK / ERR range
  *   SAVE / RESET / BOOT / HELP
@@ -51,8 +51,8 @@
 #include <stdint.h>
 #include <string.h>
 
-#define WA_MAGIC 0x57414444u /* "WADD" */
-#define WA_VERSION 52
+#define WA_MAGIC 0x57414445u /* "WADE" */
+#define WA_VERSION 53
 #define WA_MAX_LINE 200
 #define WA_POINTS 5
 #define WA_WIN 8
@@ -98,8 +98,8 @@ struct wa_state {
     int32_t prev_gain;
     int32_t prev_gain_x;
     int32_t prev_gain_y;
-    int64_t raw_x;
-    int64_t raw_y;
+    int64_t acc_x;
+    int64_t acc_y;
     int64_t sent_x;
     int64_t sent_y;
     int32_t win_dx[WA_WIN];
@@ -569,19 +569,15 @@ static int wa_handle(const struct device *dev, struct input_event *event, uint32
     g_tel_v = speed_q16;
     g_tel_gain = (uint32_t)gain;
 
-    /* absolute displacement mapping for this axis */
-    int64_t raw = (is_x ? st->raw_x : st->raw_y) + value;
-    int64_t sent = is_x ? st->sent_x : st->sent_y;
-    int64_t target = (raw * gain) >> 16;
-    int64_t delta = target - sent;
+    /* absolute position accumulator: every step is scaled by the gain that
+     * applies to that step, so changing gain never rewrites history */
+    int64_t *acc = is_x ? &st->acc_x : &st->acc_y;
+    int64_t *sent = is_x ? &st->sent_x : &st->sent_y;
 
-    if (is_x) {
-        st->raw_x = raw;
-        st->sent_x = target;
-    } else {
-        st->raw_y = raw;
-        st->sent_y = target;
-    }
+    *acc += (int64_t)value * gain;
+    int64_t target = (*acc) >> 16;
+    int64_t delta = target - *sent;
+    *sent = target;
 
     int32_t out = (int32_t)CLAMP(delta, -32767, 32767);
 
@@ -1108,7 +1104,7 @@ static void wa_line(char *line) {
     if (!strcmp(line, "PING")) {
         wa_puts("PONG\r\n");
     } else if (!strcmp(line, "INFO")) {
-        wa_puts("UFA-WINACCEL 52 1 2000000000\r\n");
+        wa_puts("UFA-WINACCEL 53 1 2000000000\r\n");
     } else if (!strcmp(line, "GET")) {
         wa_print_cfg();
     } else if (!strcmp(line, "SAVE")) {
@@ -1168,7 +1164,7 @@ static void wa_cmd_thread(void *a, void *b, void *c) {
     while (!device_is_ready(wa_uart)) {
         k_msleep(100);
     }
-    wa_puts("UFA-WINACCEL 52 ready\r\n");
+    wa_puts("UFA-WINACCEL 53 ready\r\n");
 
     while (1) {
         uint8_t ch;
