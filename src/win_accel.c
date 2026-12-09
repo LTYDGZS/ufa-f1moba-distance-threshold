@@ -413,13 +413,13 @@ static int32_t wa_xp_gain(const struct wa_config *cfg, uint32_t speed_q16) {
     int32_t ms = (int32_t)cfg->xp_mspeed_q16;
     int64_t base;
 
-    if ((int32_t)speed_q16 <= t1) {
+    /* hard steps: below t1 -> g1, t1..t2 -> g2, above t2 -> g2 * mouseaccel */
+    if ((int32_t)speed_q16 < t1) {
         base = g1;
-    } else if (t2 <= t1 || (int32_t)speed_q16 >= t2) {
-        base = (int64_t)g2 * ma >> 16;
+    } else if ((int32_t)speed_q16 < t2) {
+        base = g2;
     } else {
-        base = g1 + (int32_t)(((int64_t)(g2 - g1) *
-                              ((int32_t)speed_q16 - t1)) / (t2 - t1));
+        base = (int64_t)g2 * ma >> 16;
     }
     return (int32_t)((base * ms) >> 16);
 }
