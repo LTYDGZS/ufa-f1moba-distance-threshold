@@ -20,7 +20,7 @@
  *
  * CDC protocol:
  *   PING
- *   INFO    -> UFA-WINACCEL 54 1 2000000000
+ *   INFO    -> UFA-WINACCEL 55 1 2000000000
  *   GET     -> CFG 27 <enabled> <cap> <x0> <y0> ... <x4> <y4>
  *   CONF <enabled> <cap> <x0> <y0> ... <x4> <y4>   -> OK / ERR range
  *   SAVE / RESET / BOOT / HELP
@@ -51,8 +51,8 @@
 #include <stdint.h>
 #include <string.h>
 
-#define WA_MAGIC 0x57414446u /* "WADF" */
-#define WA_VERSION 54
+#define WA_MAGIC 0x57414447u /* "WADG" */
+#define WA_VERSION 55
 #define WA_MAX_LINE 200
 #define WA_POINTS 5
 #define WA_WIN 8
@@ -102,6 +102,8 @@ struct wa_state {
     int64_t acc_y;
     int64_t debt_x;
     int64_t debt_y;
+    int64_t raw_x;
+    int64_t raw_y;
     int64_t sent_x;
     int64_t sent_y;
     int32_t win_dx[WA_WIN];
@@ -580,14 +582,16 @@ static int wa_handle(const struct device *dev, struct input_event *event, uint32
 
     int64_t *debt = is_x ? &st->debt_x : &st->debt_y;
 
+    int64_t *raw = is_x ? &st->raw_x : &st->raw_y;
+
     *acc += (int64_t)value * gain;
     int64_t target = (*acc) >> 16;
     int64_t delta = target - *sent;
     *sent = target;
+    *raw += value;
 
-    /* acceleration must not move the cursor away from the absolute physical
-     * position: remember the extra distance and pay it back after the flick */
-    *debt += ((int64_t)value * gain >> 16) - value;
+    /* how far the accelerated cursor is away from the absolute position */
+    *debt = *sent - *raw;
 
     int32_t out = (int32_t)CLAMP(delta, -32767, 32767);
 
@@ -605,7 +609,7 @@ static int wa_handle(const struct device *dev, struct input_event *event, uint32
     if (event->sync) {
         wa_fix_state = st;
         if (st->debt_x != 0 || st->debt_y != 0) {
-            k_work_reschedule(&wa_fix_work, K_MSEC(30));
+            k_work_reschedule(&wa_fix_work, K_MSEC(20));
         }
     }
 
@@ -615,34 +619,38 @@ static int wa_handle(const struct device *dev, struct input_event *event, uint32
 static void wa_fix_handler(struct k_work *work) {
     struct wa_state *st = wa_fix_state;
 
-    if (st == NULL || (st->debt_x == 0 && st->debt_y == 0)) {
+    if (st == NULL) {
+        return;
+    }
+    if (st->debt_x == 0 && st->debt_y == 0) {
         return;
     }
 
     uint64_t now_us = k_ticks_to_us_floor64(k_uptime_ticks());
 
-    if (st->last_us && now_us - st->last_us < 25000ULL) {
-        k_work_reschedule(&wa_fix_work, K_MSEC(10));
+    if (st->last_us && now_us - st->last_us < 18000ULL) {
+        k_work_reschedule(&wa_fix_work, K_MSEC(2));
         return;
     }
 
-    int32_t sx = (int32_t)CLAMP(st->debt_x, -3, 3);
-    int32_t sy = (int32_t)CLAMP(st->debt_y, -3, 3);
+    /* instant correction: one report brings the cursor back to the absolute
+     * physical position */
+    int32_t sx = (int32_t)CLAMP(st->debt_x, -32767, 32767);
+    int32_t sy = (int32_t)CLAMP(st->debt_y, -32767, 32767);
 
-    if (sx != 0 || sy != 0) {
-        st->debt_x -= sx;
-        st->debt_y -= sy;
-        st->acc_x -= (int64_t)sx << 16;
-        st->acc_y -= (int64_t)sy << 16;
-        st->sent_x -= sx;
-        st->sent_y -= sy;
-        zmk_hid_mouse_movement_set((int16_t)sx, (int16_t)sy);
-        zmk_endpoint_send_mouse_report();
-        zmk_hid_mouse_movement_set(0, 0);
-    }
+    st->debt_x -= sx;
+    st->debt_y -= sy;
+    st->acc_x -= (int64_t)sx << 16;
+    st->acc_y -= (int64_t)sy << 16;
+    st->sent_x -= sx;
+    st->sent_y -= sy;
+
+    zmk_hid_mouse_movement_set(-(int16_t)sx, -(int16_t)sy);
+    zmk_endpoint_send_mouse_report();
+    zmk_hid_mouse_movement_set(0, 0);
 
     if (st->debt_x != 0 || st->debt_y != 0) {
-        k_work_reschedule(&wa_fix_work, K_MSEC(4));
+        k_work_reschedule(&wa_fix_work, K_MSEC(1));
     }
 }
 
@@ -1158,7 +1166,7 @@ static void wa_line(char *line) {
     if (!strcmp(line, "PING")) {
         wa_puts("PONG\r\n");
     } else if (!strcmp(line, "INFO")) {
-        wa_puts("UFA-WINACCEL 54 1 2000000000\r\n");
+        wa_puts("UFA-WINACCEL 55 1 2000000000\r\n");
     } else if (!strcmp(line, "GET")) {
         wa_print_cfg();
     } else if (!strcmp(line, "SAVE")) {
@@ -1218,7 +1226,7 @@ static void wa_cmd_thread(void *a, void *b, void *c) {
     while (!device_is_ready(wa_uart)) {
         k_msleep(100);
     }
-    wa_puts("UFA-WINACCEL 54 ready\r\n");
+    wa_puts("UFA-WINACCEL 55 ready\r\n");
 
     while (1) {
         uint8_t ch;
