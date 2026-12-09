@@ -123,6 +123,8 @@ struct wa_state {
 static struct wa_config g_cfg;
 static volatile uint32_t g_cfg_seq;
 static struct wa_state wa_states[CONFIG_ZMK_INPUT_PROCESSOR_WIN_ACCEL_MAX_LISTENERS];
+static struct wa_state *wa_fix_state;
+static struct k_work_delayable wa_fix_work;
 
 static volatile uint32_t g_tel_v;
 static volatile uint32_t g_tel_gain = 1 << 16;
@@ -609,9 +611,6 @@ static int wa_handle(const struct device *dev, struct input_event *event, uint32
 
     return ZMK_INPUT_PROC_CONTINUE;
 }
-
-static struct wa_state *wa_fix_state;
-static struct k_work_delayable wa_fix_work;
 
 static void wa_fix_handler(struct k_work *work) {
     struct wa_state *st = wa_fix_state;
