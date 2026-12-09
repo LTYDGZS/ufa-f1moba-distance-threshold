@@ -37,8 +37,8 @@
         rot_enc: sensor_rotate {
             compatible = "zmk,behavior-sensor-rotate";
             #sensor-binding-cells = <0>;
-            bindings = <&ec_s MOVE_Y(-16)>, <&ec_s MOVE_Y(16)>;
-            tap-ms = <65>;
+            bindings = <&ec_s MOVE_Y(-100)>, <&ec_s MOVE_Y(100)>;
+            tap-ms = <10>;
         };
     };
 
