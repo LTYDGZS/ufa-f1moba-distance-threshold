@@ -701,6 +701,199 @@ static const struct zmk_input_processor_driver_api wa_api = {.handle_event = wa_
 
 DT_INST_FOREACH_STATUS_OKAY(WA_INST)
 
+
+/* ------------------------------------------------------------------------- */
+/* HID feature-report config channel                                         */
+/* ------------------------------------------------------------------------- */
+
+#include "wa_hid.h"
+
+static uint8_t wa_wire_buf[WA_WIRE_BYTES];
+
+static void wa_to_wire(const struct wa_config *c, uint32_t *w) {
+    int i = 0;
+
+    w[i++] = c->mode;
+    w[i++] = c->enabled;
+    w[i++] = c->cap_q16;
+    w[i++] = c->split_q16;
+    w[i++] = c->slope_q16;
+    w[i++] = c->reverse;
+    w[i++] = c->sens_q16;
+    w[i++] = (uint32_t)c->rate_q16;
+    w[i++] = c->max_gain_q16;
+    w[i++] = c->decay_q16;
+    w[i++] = c->decay_mode;
+    w[i++] = c->decay_thr1_q16;
+    w[i++] = c->decay_thr2_q16;
+    w[i++] = c->step_q16;
+    w[i++] = c->xp_t1_q16;
+    w[i++] = c->xp_t2_q16;
+    w[i++] = c->xp_accel_q16;
+    w[i++] = c->xp_speed_q16;
+    w[i++] = c->xp_maccel_q16;
+    w[i++] = c->xp_mspeed_q16;
+    for (int k = 0; k < WA_POINTS; k++) {
+        w[i++] = c->x[k];
+    }
+    for (int k = 0; k < WA_POINTS; k++) {
+        w[i++] = c->y[k];
+    }
+    for (int k = 0; k < WA_POINTS; k++) {
+        w[i++] = c->dx[k];
+    }
+    for (int k = 0; k < WA_POINTS; k++) {
+        w[i++] = c->dy[k];
+    }
+}
+
+static void wa_from_wire(const uint32_t *w, struct wa_config *c) {
+    int i = 0;
+
+    c->mode = w[i++];
+    c->enabled = (uint8_t)w[i++];
+    c->cap_q16 = w[i++];
+    c->split_q16 = w[i++];
+    c->slope_q16 = w[i++];
+    c->reverse = w[i++];
+    c->sens_q16 = w[i++];
+    c->rate_q16 = (int32_t)w[i++];
+    c->max_gain_q16 = w[i++];
+    c->decay_q16 = w[i++];
+    c->decay_mode = w[i++];
+    c->decay_thr1_q16 = w[i++];
+    c->decay_thr2_q16 = w[i++];
+    c->step_q16 = w[i++];
+    c->xp_t1_q16 = w[i++];
+    c->xp_t2_q16 = w[i++];
+    c->xp_accel_q16 = w[i++];
+    c->xp_speed_q16 = w[i++];
+    c->xp_maccel_q16 = w[i++];
+    c->xp_mspeed_q16 = w[i++];
+    for (int k = 0; k < WA_POINTS; k++) {
+        c->x[k] = w[i++];
+    }
+    for (int k = 0; k < WA_POINTS; k++) {
+        c->y[k] = w[i++];
+    }
+    for (int k = 0; k < WA_POINTS; k++) {
+        c->dx[k] = w[i++];
+    }
+    for (int k = 0; k < WA_POINTS; k++) {
+        c->dy[k] = w[i++];
+    }
+}
+
+static void wa_apply_wire(struct k_work *work) {
+    struct wa_config cfg;
+
+    wa_defaults(&cfg);
+    wa_from_wire((const uint32_t *)wa_wire_buf, &cfg);
+    wa_finish(&cfg);
+    if (!wa_valid(&cfg)) {
+        return;
+    }
+    wa_save(&cfg);
+    wa_publish(&cfg);
+}
+
+static void wa_boot_work(struct k_work *work) {
+    k_msleep(50);
+#if IS_ENABLED(CONFIG_RETENTION_BOOT_MODE)
+    bootmode_set(BOOT_MODE_TYPE_BOOTLOADER);
+#endif
+    sys_reboot(SYS_REBOOT_WARM);
+}
+
+static K_WORK_DEFINE(wa_apply_job, wa_apply_wire);
+static K_WORK_DEFINE(wa_boot_job, wa_boot_work);
+
+int wa_hid_cmd(const uint8_t *in, size_t len, uint8_t *out, size_t out_len) {
+    if (len < 3 || out_len < WA_HID_REPORT_SIZE) {
+        return -1;
+    }
+    memset(out, 0, WA_HID_REPORT_SIZE);
+
+    const uint8_t op = in[0];
+    const uint8_t idx = in[1];
+    const uint8_t total = in[2];
+
+    switch (op) {
+    case WA_HID_OP_PING:
+        out[0] = WA_HID_OK;
+        out[1] = (uint8_t)(WA_VERSION & 0xFF);
+        out[2] = (uint8_t)((WA_VERSION >> 8) & 0xFF);
+        out[3] = WA_HID_CHUNKS;
+        out[4] = WA_HID_CHUNK;
+        return 0;
+    case WA_HID_OP_GET: {
+        struct wa_config cfg;
+        uint32_t wire[WA_WIRE_WORDS];
+
+        if (!wa_snapshot(&cfg)) {
+            out[0] = WA_HID_ERR;
+            return 0;
+        }
+        wa_to_wire(&cfg, wire);
+        size_t off = (size_t)idx * WA_HID_CHUNK;
+        if (off >= WA_WIRE_BYTES) {
+            out[0] = WA_HID_ERR;
+            return 0;
+        }
+        size_t n = MIN(WA_HID_CHUNK, WA_WIRE_BYTES - off);
+        memcpy(&out[3], ((const uint8_t *)wire) + off, n);
+        out[0] = WA_HID_OK;
+        out[1] = idx;
+        out[2] = total;
+        return 0;
+    }
+    case WA_HID_OP_SET: {
+        size_t off = (size_t)idx * WA_HID_CHUNK;
+        if (off >= WA_WIRE_BYTES) {
+            out[0] = WA_HID_ERR;
+            return 0;
+        }
+        size_t n = MIN(WA_HID_CHUNK, WA_WIRE_BYTES - off);
+        memcpy(wa_wire_buf + off, &in[3], n);
+        if (idx + 1 >= total) {
+            k_work_submit(&wa_apply_job);
+        }
+        out[0] = WA_HID_OK;
+        out[1] = idx;
+        return 0;
+    }
+    case WA_HID_OP_SAVE: {
+        struct wa_config cfg;
+
+        if (!wa_snapshot(&cfg) || wa_save(&cfg) < 0) {
+            out[0] = WA_HID_ERR;
+            return 0;
+        }
+        out[0] = WA_HID_OK;
+        return 0;
+    }
+    case WA_HID_OP_RESET: {
+        struct wa_config cfg;
+
+        wa_defaults(&cfg);
+        if (wa_save(&cfg) < 0) {
+            out[0] = WA_HID_ERR;
+            return 0;
+        }
+        wa_publish(&cfg);
+        out[0] = WA_HID_OK;
+        return 0;
+    }
+    case WA_HID_OP_BOOT:
+        k_work_submit(&wa_boot_job);
+        out[0] = WA_HID_OK;
+        return 0;
+    default:
+        out[0] = WA_HID_ERR;
+        return 0;
+    }
+}
+
 /* ------------------------------------------------------------------------- */
 /* CDC config channel                                                        */
 /* ------------------------------------------------------------------------- */
