@@ -515,8 +515,8 @@ static int wa_handle(const struct device *dev, struct input_event *event, uint32
 
     if (st->cfg.mode) {
         /* XP mode: each axis is accelerated on its own, using its own speed */
-        uint32_t vx = (uint32_t)(((uint64_t)ABS(dx) << 16) / dt_ms);
-        uint32_t vy = (uint32_t)(((uint64_t)ABS(dy) << 16) / dt_ms);
+        uint32_t vx = (uint32_t)(((uint64_t)(dx < 0 ? -dx : dx) << 16) / dt_ms);
+        uint32_t vy = (uint32_t)(((uint64_t)(dy < 0 ? -dy : dy) << 16) / dt_ms);
         int32_t gx = wa_finish_gain(&st->cfg, vx, wa_xp_gain(&st->cfg, vx),
                                     &st->prev_gain_x, dt_ms);
         int32_t gy = wa_finish_gain(&st->cfg, vy, wa_xp_gain(&st->cfg, vy),
